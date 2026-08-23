@@ -866,8 +866,24 @@ class SettingsWindow(NSObject):
             "changeGlassTint:", key="glass_tint_alpha", unit="%",
             indent=INDENT,
         )
-        b.note(t("줄마다 유리 알약이 하나씩 붙어 가사와 함께 움직입니다.",
-                 "Each line gets its own pane, and it travels with the line."))
+        self.controls["glass_on_light"] = b.popup(
+            t("밝은 배경에서는", "Over a bright screen"),
+            [t("진한 판으로 바꾸기", "Swap it for a dark panel"),
+             t("그대로 유리", "Keep the glass")],
+            0 if config.get("glass_on_light") != "glass" else 1,
+            self, "changeGlassOnLight:", indent=INDENT,
+        )
+        b.note(t("줄마다 유리 알약이 하나씩 붙어 가사와 함께 움직입니다.\n"
+                 "흰 화면 위의 맑은 유리는 유리로 보이지 않고, 그 위에서 "
+                 "읽히려면 글자가 어두워져야 해서 앨범 색이 죽습니다. 판을 "
+                 "깔면 글자가 밤에 쓰던 밝기와 채도를 그대로 씁니다. "
+                 "유리의 결을 끝까지 지키고 싶다면 '그대로 유리' 를 고르세요.",
+                 "Each line gets its own pane, and it travels with the line.\n"
+                 "Clear glass over a white screen is barely glass, and the "
+                 "words have to go dark to survive it — which is where the "
+                 "album's colours die. A panel lets them keep the brightness "
+                 "and saturation they have at night. Choose to keep the "
+                 "glass if the material matters more than the colour."))
 
         b.section(t("움직임", "Motion"))
         self.controls["animate"] = b.switch(
@@ -1094,6 +1110,10 @@ class SettingsWindow(NSObject):
 
     def changeGlassTint_(self, sender):
         self._store_percent("glass_tint_alpha", sender)
+
+    def changeGlassOnLight_(self, sender):
+        config.set("glass_on_light",
+                   "plate" if sender.indexOfSelectedItem() == 0 else "glass")
 
     def toggleAdvanced_(self, sender):
         self.advanced_open = not self.advanced_open
@@ -1394,6 +1414,7 @@ class SettingsWindow(NSObject):
         self.controls["glass"].setEnabled_(GLASS_AVAILABLE)
         self.controls["glass_clear"].setEnabled_(glass)
         self.controls["glass_tint_alpha"].setEnabled_(glass)
+        self.controls["glass_on_light"].setEnabled_(glass)
 
         # "몇 줄까지" only means anything while long lines are being wrapped.
         # Left live in the other two modes it was a slider that moved and

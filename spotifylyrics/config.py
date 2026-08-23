@@ -34,6 +34,11 @@ DEFAULTS = {
     "glass": False,
     "glass_tint_alpha": 0.0,
     "glass_clear": True,
+    # What a row does when the desktop behind it is bright.
+    #   plate — trade the glass for a flat dark panel and keep the words
+    #           at full brightness and saturation
+    #   glass — stay glass, and let the words go dark to survive the white
+    "glass_on_light": "plate",
     # Text
     "font_family": "",  # "" means the system font
     "font_size": 15,
