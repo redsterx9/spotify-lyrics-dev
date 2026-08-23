@@ -5,7 +5,6 @@ import time
 
 import objc
 from AppKit import (
-    NSAnimationContext,
     NSColor,
     NSFont,
     NSFontAttributeName,
@@ -31,9 +30,11 @@ from AppKit import (
     NSWindowCollectionBehaviorStationary,
     NSWindowStyleMaskBorderless,
     NSWindowStyleMaskNonactivatingPanel,
+    NSWindowOcclusionStateVisible,
     NSBackingStoreBuffered,
 )
 from Foundation import (
+    NSProcessInfo,
     NSAttributedString,
     NSMakePoint,
     NSMakeRect,
@@ -122,14 +123,20 @@ FLOW_ROUND = 5   # decimals, only so the cache key stays finite
 # The colour gets its own clock. The app's main tick is 10Hz — plenty for
 # advancing lyrics, but a colour that jumps ten times a second reads as a
 # stutter, not a flow.
-FLOW_FPS = 30.0
+#
+# 24 rather than 30. Measured over twelve seconds, one animated style cost
+# 20% of a core against 4% for a still one — five times, paid continuously
+# by a menu-bar app somebody leaves open all day. 24 is film's own rate and
+# the drop is not visible on a slow colour drift; the rest of the saving
+# comes from sub-lines no longer being painted with a gradient at all.
+FLOW_FPS = 24.0
 # Stand-in tempo for songs with no BPM, so the colour keeps roughly the
 # pace it would have had if we had found one.
 ASSUMED_BPM = 110.0
 # How often the overlay insists on its place in the window list again.
 REASSERT_INTERVAL = 2.0
-# The line being sung is the one the eye is on; the rows above and below sit
-# at 42%/55% opacity and their colour drifts slowly. Repainting them on
+# The line being sung is the one the eye is on; the rows above and below are
+# dimmer and smaller, and their colour drifts slowly. Repainting them on
 # every frame cost as much as the line that matters and showed nothing.
 QUIET_ROW_EVERY = 3
 
@@ -208,8 +215,14 @@ FIELD_INSET = 2.0
 SLOT_COUNT = 5
 # Fading toward white loses contrast far faster than fading toward black, so
 # the quiet rows have to be held much closer to full strength on light desktops.
-SLOT_ALPHA = [0.0, 0.42, 1.0, 0.55, 0.0]
-SLOT_ALPHA_LIGHT = [0.0, 0.62, 1.0, 0.74, 0.0]
+#
+# Raised from 0.42/0.55. Transparency makes a hierarchy against a flat
+# desktop and simply dissolves against a photograph — over album art or a
+# video the neighbouring lines were not quiet, they were illegible. The
+# hierarchy is carried by SLOT_SCALE, which a busy backdrop cannot erase;
+# these only need to say "not this one".
+SLOT_ALPHA = [0.0, 0.58, 1.0, 0.70, 0.0]
+SLOT_ALPHA_LIGHT = [0.0, 0.72, 1.0, 0.82, 0.0]
 # The playing line is the big one. This is a real font size per row rather
 # than a layer transform — AppKit owns the layers of its views and resets
 # any transform we set on the next layout pass.
@@ -264,6 +277,15 @@ class Overlay(NSObject):
         last = self._flow_last
         self._flow_last = now
         if last is None or not self.window.isVisible():
+            return
+        # Painting a colour nobody can see is the easiest work to skip.
+        # A full-screen app or another Space hides the overlay while the
+        # window still answers `isVisible`, and this is what notices.
+        if not (self.window.occlusionState() & NSWindowOcclusionStateVisible):
+            return
+        # Somebody watching their battery has said what they want. A drifting
+        # gradient is the first thing that should go.
+        if NSProcessInfo.processInfo().isLowPowerModeEnabled():
             return
         self.advance_flow(now - last)
 
@@ -380,8 +402,25 @@ class Overlay(NSObject):
         self.container.setFrame_(frame)
 
     @objc.python_method
+    def _home_screen(self):
+        """Which display the overlay belongs on, held still.
+
+        `NSScreen.mainScreen()` is the screen holding the key window, not
+        the main display — so on a second monitor the answer changed with
+        whatever the listener happened to be typing in, and the lyrics moved
+        across to meet it. The overlay stays on the screen that owns the
+        menu bar, which is the one the listener calls "the main one", and
+        falls back to whichever screen it is already on.
+        """
+        screens = NSScreen.screens()
+        if screens:
+            return screens[0]
+        return self.window.screen() if getattr(self, "window", None) else None
+
+    @objc.python_method
     def _window_rect(self, window_h, width=None):
-        screen = NSScreen.mainScreen().visibleFrame()
+        home = self._home_screen()
+        screen = (home or NSScreen.mainScreen()).visibleFrame()
         width = float(width if width is not None else self._target_width())
         side_gap = config.get("margin_right")
         edge_gap = config.get("margin_top")
@@ -491,7 +530,7 @@ class Overlay(NSObject):
         """
         if _overflow_mode() != "extend":
             return False
-        screen = NSScreen.mainScreen().visibleFrame()
+        screen = (self._home_screen() or NSScreen.mainScreen()).visibleFrame()
         room = screen.size.width - 2 * config.get("margin_right")
         # Same formula as _target_width, or the window stops growing at a
         # width this still calls "fits" and the line is quietly cut.
@@ -506,7 +545,7 @@ class Overlay(NSObject):
         the ceiling differs: "extend" may use the whole screen, the other
         modes stop at a share of it and cut or wrap past that.
         """
-        screen = NSScreen.mainScreen().visibleFrame()
+        screen = (self._home_screen() or NSScreen.mainScreen()).visibleFrame()
         room = screen.size.width - 2 * config.get("margin_right")
         if _overflow_mode() != "extend":
             room *= WIDTH_SHARE
@@ -593,10 +632,12 @@ class Overlay(NSObject):
 
     @objc.python_method
     def _on_config_change(self, key):
+        # `None` means everything changed at once — a reset — so nothing is
+        # safe to assume still holds.
         if key in ("enabled",):
             return
-        if key in ("font_size", "sub_font_size", "font_family", "font_bold",
-                   "lyric_overflow"):
+        if key is None or key in ("font_size", "sub_font_size", "font_family",
+                                  "font_bold", "lyric_overflow"):
             self.track_extent = self._measure_track()
         self._rebuild_views()
 
@@ -886,7 +927,11 @@ class Overlay(NSObject):
         if credit:
             base = config.get("sub_font_size")
         size = max(round(base * scale), 8)
-        font = _font(size, config.get("font_bold"))
+        # A sub-line never takes the bold weight, even when the lyrics do.
+        # Weight is the cheapest hierarchy there is and it survives any
+        # backdrop; matching the lyric's weight threw it away and left the
+        # pronunciation shouting as loudly as the words being sung.
+        font = _font(size, config.get("font_bold") and main and not credit)
 
         paragraph = NSMutableParagraphStyle.alloc().init()
         paragraph.setAlignment_(
@@ -901,7 +946,7 @@ class Overlay(NSObject):
             glass=bool(config.get("glass") and GLASS_AVAILABLE),
         )
 
-        if config.get("text_gradient") and not credit:
+        if config.get("text_gradient") and main and not credit:
             bounds = field.frame().size
             shape = self._gradient_shape()
             color = palette.gradient_color(
@@ -910,8 +955,16 @@ class Overlay(NSObject):
                 style=shape["style"],
                 phase=self.flow_phase,
             )
-        else:
+        elif main or credit:
             color = palette.solid_color(stops[0])
+        else:
+            # Pronunciations and translations come off the song's palette so
+            # they still belong to the track, but flat and desaturated so the
+            # eye reaches the sung line first. It buys the frame rate back
+            # too: these were the extra gradient images drawn every tick.
+            color = palette.sub_color(
+                stops, dark_bg, glass=bool(config.get("glass") and GLASS_AVAILABLE)
+            )
 
         attrs = {
             NSFontAttributeName: font,

@@ -24,8 +24,20 @@ import urllib.request
 from .config import config
 from . import safety
 
-FEED_URL = "https://spotifylyrics.invalid/appcast.json"
+# Empty until there is somewhere real to ask. It used to hold a
+# `.invalid` placeholder — a TLD the DNS system is required never to
+# resolve — so the daily check could only ever fail, wrote a line into the
+# log every time it did, and the switch offering to "tell me about new
+# versions" quietly promised something no build could deliver. Empty is
+# honest: `configured()` is False, nothing is checked, and the settings
+# window leaves the switch out entirely.
+FEED_URL = ""
 TIMEOUT = 12
+
+
+def configured():
+    """Whether this build has an update channel at all."""
+    return FEED_URL.startswith("https://")
 
 
 def current_version():
@@ -68,6 +80,8 @@ def check(force=False):
 
     Returns the release dict when there is something newer, else None.
     """
+    if not configured():
+        return None
     if not force and not config.get("auto_update"):
         return None
     installed = current_version()

@@ -9,6 +9,7 @@ from AppKit import (
     NSAlert,
     NSAlertFirstButtonReturn,
     NSApp,
+    NSWorkspace,
     NSApplication,
     NSApplicationActivationPolicyAccessory,
     NSApplicationActivationPolicyRegular,
@@ -17,7 +18,8 @@ from AppKit import (
     NSMenuItem,
     NSStatusBar,
 )
-from Foundation import NSDistributedNotificationCenter, NSObject, NSTimer
+from Foundation import (NSDistributedNotificationCenter, NSObject, NSTimer,
+                        NSURL)
 from PyObjCTools import AppHelper
 
 from .config import TRIGGER_PATH, config
@@ -43,6 +45,18 @@ TRIGGER_INTERVAL = 0.5
 # Past this much disagreement we assume a seek rather than poll jitter.
 SEEK_THRESHOLD = 1.0
 DRIFT_CORRECTION = 0.08
+# How often the menu bar is asked to re-read whether anything is wrong.
+STATUS_INTERVAL = 2.0
+# A track change wants its artwork now rather than in five seconds, so the
+# poll speeds up until it arrives. It has to give up eventually: when the
+# Apple Events permission is refused the answer never comes, and the loop
+# used to spin an osascript every 0.4s for as long as the app was open.
+ARTWORK_RETRIES = 6
+
+# Where the two permissions this app needs are switched on.
+PRIVACY_PANE = "x-apple.systempreferences:com.apple.preference.security"
+AUTOMATION_URL = PRIVACY_PANE + "?Privacy_Automation"
+SCREEN_URL = PRIVACY_PANE + "?Privacy_ScreenCapture"
 
 
 class AppController(NSObject):
@@ -61,6 +75,9 @@ class AppController(NSObject):
         self.artwork_stale = False
         self.next_backdrop = 0.0
         self.next_trigger = 0.0
+        self.next_status = 0.0
+        self.artwork_tries = 0
+        self.trouble = None
         self.play_pos = None
         self.last_frame = None
         self.pending_tutorial = False
@@ -170,7 +187,9 @@ class AppController(NSObject):
         if previous and previous.get("name") == state["name"]:
             state["artwork"] = previous.get("artwork") or ""
         self.snapshot = (state, time.monotonic())
-        self.artwork_stale = not state["artwork"]
+        if not state["artwork"]:
+            self.artwork_stale = True
+            self.artwork_tries = 0
 
     @objc.python_method
     def _poll_loop(self):
@@ -189,61 +208,162 @@ class AppController(NSObject):
         if state is not None:
             self.snapshot = (state, time.monotonic())
             self.artwork_stale = False
+            self.artwork_tries = 0
         elif self.snapshot and self.snapshot[0] is not None:
             # Spotify quit or stopped; the notification for that may not
             # arrive, so the poll is what notices.
             self.snapshot = (None, 0.0)
-        # A track change needs its artwork now, not in five seconds.
-        time.sleep(0.4 if self.artwork_stale else POLL_INTERVAL)
+        # A track change needs its artwork now, not in five seconds — but
+        # only for a few turns. Without the count, a refused permission
+        # meant the answer never arrived and this asked forever.
+        hurry = self.artwork_stale and self.artwork_tries < ARTWORK_RETRIES
+        if hurry:
+            self.artwork_tries += 1
+        time.sleep(0.4 if hurry else POLL_INTERVAL)
 
     @objc.python_method
     def _build_status_item(self):
         item = NSStatusBar.systemStatusBar().statusItemWithLength_(-1)
-        button = item.button()
-        icon = NSImage.imageWithSystemSymbolName_accessibilityDescription_(
-            "music.note.list", "가사 오버레이"
-        )
-        if icon is not None:
-            icon.setTemplate_(True)
-            button.setImage_(icon)
-        else:
-            button.setTitle_("♪")
-        button.setToolTip_("Spotify 가사 오버레이")
+        self.status_item = item
+        item.button().setTitle_("♪")
 
         menu = NSMenu.alloc().init()
+
+        # Sits at the top and stays hidden until something is actually
+        # wrong. A fault the listener cannot see is a fault they cannot fix,
+        # and the one that stops this app dead — a refused Apple Events
+        # permission — used to live only in a log file.
+        fault = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "", "openPrivacy:", ""
+        )
+        fault.setTarget_(self)
+        fault.setHidden_(True)
+        menu.addItem_(fault)
+        self.fault_item = fault
+
+        fault_gap = NSMenuItem.separatorItem()
+        fault_gap.setHidden_(True)
+        menu.addItem_(fault_gap)
+        self.fault_gap = fault_gap
+
         toggle = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "오버레이 켜기", "toggleOverlay:", ""
+            "", "toggleOverlay:", ""
         )
         toggle.setTarget_(self)
         menu.addItem_(toggle)
         self.toggle_item = toggle
 
         settings_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "설정...", "openSettings:", ","
+            "", "openSettings:", ","
         )
         settings_item.setTarget_(self)
         menu.addItem_(settings_item)
+        self.settings_item = settings_item
 
         tour_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "둘러보기", "openTutorial:", ""
+            "", "openTutorial:", ""
         )
         tour_item.setTarget_(self)
         menu.addItem_(tour_item)
+        self.tour_item = tour_item
 
         menu.addItem_(NSMenuItem.separatorItem())
         quit_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "종료", "quitApp:", "q"
+            "", "quitApp:", "q"
         )
         quit_item.setTarget_(self)
         menu.addItem_(quit_item)
+        self.quit_item = quit_item
 
         item.setMenu_(menu)
-        self.status_item = item
+        self._relabel_menu()
+        self._sync_toggle_title()
+        self._sync_status(force=True)
+
+    @objc.python_method
+    def _relabel_menu(self):
+        """Write the menu in whatever language the interface speaks.
+
+        These were spelled out in Korean at build time, so the English
+        interface still dropped into Korean the moment anybody clicked the
+        one control that is always on screen.
+        """
+        self.status_item.button().setToolTip_(
+            i18n.t("Spotify 가사 오버레이", "Spotify Lyrics Overlay")
+        )
+        self.settings_item.setTitle_(i18n.t("설정...", "Settings…"))
+        self.tour_item.setTitle_(i18n.t("둘러보기", "Take the tour"))
+        self.quit_item.setTitle_(i18n.t("종료", "Quit"))
         self._sync_toggle_title()
 
     @objc.python_method
     def _sync_toggle_title(self):
-        self.toggle_item.setState_(1 if config.get("enabled") else 0)
+        """Say which way the switch goes, and tick it.
+
+        The title used to read "오버레이 켜기" whether the overlay was on or
+        off; only the checkmark moved. Naming the action outright means the
+        item reads correctly even where the tick is easy to miss.
+        """
+        on = config.get("enabled")
+        self.toggle_item.setTitle_(
+            i18n.t("가사 숨기기", "Hide lyrics") if on
+            else i18n.t("가사 보이기", "Show lyrics")
+        )
+        self.toggle_item.setState_(1 if on else 0)
+
+    @objc.python_method
+    def _sync_status(self, force=False):
+        """Put whatever is wrong into the menu bar, or take it back out."""
+        trouble = self._trouble()
+        if trouble == self.trouble and not force:
+            return
+        self.trouble = trouble
+
+        button = self.status_item.button()
+        symbol = "music.note.list" if trouble is None else "exclamationmark.triangle"
+        icon = NSImage.imageWithSystemSymbolName_accessibilityDescription_(
+            symbol, i18n.t("가사 오버레이", "Lyrics overlay")
+        )
+        if icon is not None:
+            icon.setTemplate_(True)
+            button.setImage_(icon)
+            button.setTitle_("")
+        else:
+            button.setTitle_("♪" if trouble is None else "⚠")
+
+        self.fault_item.setHidden_(trouble is None)
+        self.fault_gap.setHidden_(trouble is None)
+        if trouble is not None:
+            self.fault_item.setTitle_(trouble["menu"])
+            self.fault_item.setRepresentedObject_(trouble["url"])
+
+    @objc.python_method
+    def _trouble(self):
+        """The one fault worth interrupting somebody over, or None.
+
+        Ordered by how much it costs: no playback state means no lyrics at
+        all, so it comes first. A missing screen-recording permission only
+        costs the colour adapting to the desktop, so it waits its turn.
+        """
+        if sources.spotify_running() and sources.last_state_error() is not None:
+            return {
+                "line": i18n.t("Spotify 제어 권한이 필요합니다",
+                               "Spotify has not allowed control"),
+                "detail": i18n.t("메뉴 막대 ♪ 에서 열 수 있습니다",
+                                 "Open it from the ♪ in the menu bar"),
+                "menu": i18n.t("⚠︎ Spotify 제어 권한 열기…",
+                               "⚠︎ Allow control of Spotify…"),
+                "url": AUTOMATION_URL,
+            }
+        if config.get("adaptive_contrast") and not backdrop.can_capture():
+            return {
+                "line": None,      # not worth taking over the lyrics for
+                "detail": None,
+                "menu": i18n.t("⚠︎ 화면 기록 권한 열기…",
+                               "⚠︎ Allow screen recording…"),
+                "url": SCREEN_URL,
+            }
+        return None
 
     @objc.python_method
     def _apply_activation_policy(self):
@@ -293,15 +413,27 @@ class AppController(NSObject):
     def openTutorial_(self, sender):
         self.tutorial.show_(sender)
 
+    def openPrivacy_(self, sender):
+        """Take the listener straight to the switch they have to flip."""
+        url = sender.representedObject() if sender is not None else None
+        if not url:
+            return
+        NSWorkspace.sharedWorkspace().openURL_(NSURL.URLWithString_(url))
+
     def quitApp_(self, sender):
         AppHelper.stopEventLoop()
 
     @objc.python_method
     def _on_config_change(self, key):
         self._sync_toggle_title()
-        if key == "show_dock_icon":
+        # `None` means a reset: every key at once.
+        if key in (None, "ui_language"):
+            self._relabel_menu()
+        if key in (None, "ui_language", "adaptive_contrast"):
+            self._sync_status(force=True)
+        if key in (None, "show_dock_icon"):
             self._apply_activation_policy()
-        if key in ("translate_enabled", "romanize_enabled",
+        if key in (None, "translate_enabled", "romanize_enabled",
                    "target_lang", "skip_langs", "show_credits"):
             # These change what we need to have fetched, so start over.
             self.cache.clear()
@@ -321,6 +453,10 @@ class AppController(NSObject):
             self.next_trigger = now + TRIGGER_INTERVAL
             self._check_trigger()
 
+        if now >= self.next_status:
+            self.next_status = now + STATUS_INTERVAL
+            self._sync_status()
+
         if not config.get("enabled"):
             self.overlay.hide()
             return
@@ -333,11 +469,22 @@ class AppController(NSObject):
             return
 
         snapshot = self.snapshot
-        if snapshot is None:
-            return  # first poll has not answered yet
+        state = snapshot[0] if snapshot else None
 
-        state, taken_at = snapshot
-        if state is None or not state["playing"]:
+        if state is None:
+            # "Nothing is playing" and "we cannot read what is playing" are
+            # different answers, and the second one used to look exactly
+            # like the first: an empty screen and a line in a log file.
+            trouble = self.trouble
+            if trouble is not None and trouble["line"]:
+                self._show_message(trouble["line"], trouble["detail"])
+                return
+            if snapshot is not None:
+                self.overlay.hide()
+            return
+
+        taken_at = snapshot[1]
+        if not state["playing"]:
             self.overlay.hide()
             return
 
@@ -366,16 +513,22 @@ class AppController(NSObject):
             # The sub-lines have to be measured with the rest or the window
             # is cut too narrow for them and they lose their tails.
             self.overlay.set_track_lines(
-                [text for _, text in body],
-                [self.entry[kind][i]
-                 for kind in ("rom", "trans")
-                 if self.entry and self.entry.get(kind)
-                 for i, _ in body
-                 if i < len(self.entry[kind])],
+                [text for _, text in body], _sub_lines(self.entry, len(body))
             )
         self.overlay.set_tempo(self.entry.get("bpm") if self.entry else None)
         self._update_backdrop(state)
         self._render(state)
+        self.overlay.show()
+
+    @objc.python_method
+    def _show_message(self, line, detail):
+        """Say something in the overlay's own voice, where the words go."""
+        self.overlay.set_sub_kinds([])
+        self.overlay.set_track_lines([line, detail])
+        rows = [{} for _ in range(SLOT_COUNT)]
+        rows[SLOT_CURRENT] = {"lyric": line}
+        rows[SLOT_CURRENT + 1] = {"lyric": detail}
+        self.overlay.render(("__message__", line), rows)
         self.overlay.show()
 
     @objc.python_method
@@ -539,11 +692,11 @@ class AppController(NSObject):
 
         if not lines:
             if self.current_key in self.in_flight or entry is None:
-                note = "가사를 찾는 중..."
+                note = i18n.t("가사를 찾는 중...", "Looking for lyrics…")
             elif entry["plain_only"]:
-                note = "싱크 가사 없음"
+                note = i18n.t("싱크 가사 없음", "No time-synced lyrics")
             else:
-                note = "가사 없음"
+                note = i18n.t("가사 없음", "No lyrics found")
             title = f'{state["name"]} — {state["artist"]}'
             # These two lines are the whole content right now, so they are
             # what the window has to fit. Without this it kept whatever width
@@ -584,6 +737,27 @@ def _body_lines(entry):
     """The song's own lyrics, without the credit roll on the end."""
     lines = entry["lines"]
     return lines[:entry.get("credit_from", len(lines))]
+
+
+def _sub_lines(entry, count):
+    """Every pronunciation and translation the song will draw.
+
+    Written out rather than folded into one comprehension: the version that
+    lived inline walked `for i, _ in body`, which unpacks (timestamp, text)
+    and so indexed the lists with a float. That raised inside the render
+    tick, `safety.guard` swallowed it, and the whole tick stopped short of
+    drawing anything — for exactly the songs that have a translation, which
+    is to say the songs this app exists for.
+    """
+    if not entry:
+        return []
+    out = []
+    for kind in ("rom", "trans"):
+        values = entry.get(kind)
+        if not values:
+            continue
+        out.extend(values[i] for i in range(min(count, len(values))))
+    return out
 
 
 def _claim_single_instance():
@@ -640,11 +814,21 @@ def main(argv=None):
         print("실행 중인 앱에 전달했습니다." if command else "이미 실행 중입니다. 설정을 엽니다.")
         return
 
+    if command == "quit":
+        return          # nothing was running; nothing to stop
+
     NSApplication.sharedApplication()
     controller = AppController.alloc().init()
     controller.setup()
-    if command == "settings":
+    # These used to be dropped on a cold start: the command was consumed
+    # deciding whether to hand off to a running copy, and then ignored by
+    # the copy that actually started.
+    if command in ("on", "off"):
+        config.set("enabled", command == "on")
+    elif command == "toggle":
+        controller.toggleOverlay_(None)
+    elif command == "settings":
         controller.openSettings_(None)
-    elif command == "quit":
-        return
+    elif command == "tutorial":
+        controller.openTutorial_(None)
     AppHelper.runEventLoop()

@@ -6,7 +6,6 @@ render tick.
 """
 
 import Quartz
-from AppKit import NSBitmapImageRep
 
 # A photo behind the words is not one brightness. Ten samples per line were
 # enough for a plain desktop and far too few for album art, where a bright
@@ -14,6 +13,29 @@ from AppKit import NSBitmapImageRep
 # the pixels, so the grid can be generous.
 GRID_X = 11
 GRID_Y = 3
+
+
+
+def can_capture():
+    """Whether macOS will let us read the pixels behind the overlay.
+
+    Without this the only symptom of a refused screen-recording permission
+    was unreadable text: `sample` returns None, the per-line flags stay at
+    their "assume a dark desktop" default, and pale lyrics get drawn onto a
+    white window. Asking outright lets the app say so instead.
+    """
+    try:
+        return bool(Quartz.CGPreflightScreenCaptureAccess())
+    except AttributeError:      # pragma: no cover - very old macOS
+        return True
+
+
+def request_capture():
+    """Ask for the permission, which shows the system's own prompt once."""
+    try:
+        return bool(Quartz.CGRequestScreenCaptureAccess())
+    except AttributeError:      # pragma: no cover
+        return False
 
 
 def request_for(window):
@@ -61,24 +83,63 @@ def sample(request, rects):
     if image is None:
         return None
 
+    grabbed = _rgba_bytes(image)
+    if grabbed is None:
+        return None
+    pixels, width, height, row_bytes = grabbed
+
+    scale_x = width / request["w"]
+    scale_y = height / request["h"]
+    return [
+        _luminance(pixels, row_bytes, width, height,
+                   rect, scale_x, scale_y, request["h"])
+        for rect in rects
+    ]
+
+
+def _rgba_bytes(image):
+    """The capture as plain RGBA bytes, or None.
+
+    Reading the CGImage's own buffer means guessing at its channel order —
+    the window server hands back BGRA on one chip and RGBA on another, and
+    `NSBitmapImageRep` reports only where the alpha sits, not the byte
+    order. Guessing wrong is invisible on a grey desktop and completely
+    wrong on a coloured one. Drawing once into a context we declared
+    ourselves costs a blit of a small image and removes the question.
+
+    The alternative was `colorAtX_y_` per sample plus a colour-space
+    conversion each time: 165 PyObjC round trips and 165 ColorSync
+    conversions every 0.6 seconds, which a profile of the idle app showed
+    as the largest single thing it did.
+    """
     width = Quartz.CGImageGetWidth(image)
     height = Quartz.CGImageGetHeight(image)
     if not width or not height:
         return None
 
-    rep = NSBitmapImageRep.alloc().initWithCGImage_(image)
-    if rep is None:
+    row_bytes = width * 4
+    try:
+        space = Quartz.CGColorSpaceCreateDeviceRGB()
+        context = Quartz.CGBitmapContextCreate(
+            None, width, height, 8, row_bytes, space,
+            Quartz.kCGImageAlphaPremultipliedLast
+            | Quartz.kCGBitmapByteOrder32Big,
+        )
+        if context is None:
+            return None
+        Quartz.CGContextDrawImage(
+            context, Quartz.CGRectMake(0, 0, width, height), image
+        )
+        pixels = Quartz.CGBitmapContextGetData(context)
+    except Exception:
         return None
-
-    scale_x = width / request["w"]
-    scale_y = height / request["h"]
-    return [
-        _luminance(rep, width, height, rect, scale_x, scale_y, request["h"])
-        for rect in rects
-    ]
+    if pixels is None:
+        return None
+    return bytes(pixels.as_buffer(height * row_bytes)), width, height, row_bytes
 
 
-def _luminance(rep, width, height, rect, scale_x, scale_y, frame_h):
+def _luminance(pixels, row_bytes, width, height,
+               rect, scale_x, scale_y, frame_h):
     if rect is None:
         return None
     rx, ry, rw, rh = rect
@@ -93,25 +154,19 @@ def _luminance(rep, width, height, rect, scale_x, scale_y, frame_h):
     total = 0.0
     samples = 0
     for col in range(GRID_X):
+        x = int(left + (col + 0.5) * box_w / GRID_X)
+        if not 0 <= x < width:
+            continue
         for row in range(GRID_Y):
-            x = int(left + (col + 0.5) * box_w / GRID_X)
             y = int(top + (row + 0.5) * box_h / GRID_Y)
-            if not (0 <= x < width and 0 <= y < height):
+            if not 0 <= y < height:
                 continue
-            color = rep.colorAtX_y_(x, y)
-            if color is None:
-                continue
-            try:
-                color = color.colorUsingColorSpaceName_("NSDeviceRGBColorSpace")
-            except Exception:
-                continue
-            if color is None:
-                continue
+            at = y * row_bytes + x * 4
             total += (
-                0.2126 * color.redComponent()
-                + 0.7152 * color.greenComponent()
-                + 0.0722 * color.blueComponent()
-            )
+                0.2126 * pixels[at]
+                + 0.7152 * pixels[at + 1]
+                + 0.0722 * pixels[at + 2]
+            ) / 255.0
             samples += 1
 
     return total / samples if samples else None

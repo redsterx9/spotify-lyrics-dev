@@ -39,8 +39,11 @@ DEFAULTS = {
     "text_gradient": True,
     "gradient_source": "album",  # auto | album | custom
     "gradient_style": "random",  # random | 아래 pool 의 모양들
-    "gradient_pool": ["linear", "radial", "flow", "spin", "pulse", "orbit",
-                      "breathe", "aurora", "shimmer", "wave"],
+    # Two still shapes and one that drifts. Every animated style repaints
+    # the words 24 times a second, which measured at ten times the cost of
+    # a still one — not a price to charge somebody who never asked for it.
+    # All ten are one tick away in 설정 → 모양.
+    "gradient_pool": ["linear", "radial", "flow"],
     "gradient_angle": 0,
     "gradient_flow_speed": 45,
     "gradient_flow_bpm": True,
@@ -49,7 +52,7 @@ DEFAULTS = {
     # Lyrics handling
     "show_credits": True,
     "sync_offset": 0.0,      # seconds; + shows lines sooner
-    "lyric_overflow": "wrap",  # truncate | scroll | wrap
+    "lyric_overflow": "wrap",  # truncate | extend | wrap
     "lyric_max_lines": 2,      # how deep "wrap" goes
     # Translation
     # "" means "follow the Mac". The first run resolves it to whatever the
@@ -151,6 +154,23 @@ def native_name(code):
         return ours
     return f"{own} ({ours})"
 
+def match_language(typed):
+    """Find a language from whatever the listener typed or picked.
+
+    The combo boxes are filled with `native_name()` — "日本語 (일본어)" — and
+    the settings window used to look the answer up against LANGUAGE_NAMES,
+    which holds "일본어" alone. Nothing but Korean ever matched, so the
+    search field silently did nothing. One lookup, used by both windows.
+    """
+    typed = (typed or "").strip()
+    if not typed:
+        return None
+    for code, name in LANGUAGES:
+        if typed in (name, code, native_name(code)) or typed.lower() == code:
+            return code
+    return None
+
+
 # Only these have a dedicated romanizer.
 ROMANIZABLE = [
     ("ja", "일본어"),
@@ -201,6 +221,20 @@ class Config:
                 known.append("en")
             self._data["skip_langs"] = known
         self.save()
+
+    def reset(self):
+        """Back to the shipped defaults, language blanks and all.
+
+        Thirty-odd controls and no way out of them was the gap; the two
+        language keys are re-resolved rather than left empty so the next
+        read does not greet somebody in a language they do not speak.
+        """
+        from .i18n import reading_language
+        self._data = dict(DEFAULTS)
+        self.resolve_language(reading_language())
+        self.save()
+        for listener in self._listeners:
+            listener(None)
 
     def set(self, key, value):
         if self._data.get(key) == value:

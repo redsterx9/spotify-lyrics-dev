@@ -9,6 +9,7 @@ import math
 import objc
 from AppKit import (
     NSAlert,
+    NSImageView,
     NSAlertFirstButtonReturn,
     NSAppearanceNameAqua,
     NSAppearanceNameDarkAqua,
@@ -32,8 +33,11 @@ from AppKit import (
     NSScrollView,
     NSSlider,
     NSSwitch,
+    NSNoTabsNoBorder,
     NSTabView,
     NSTabViewItem,
+    NSToolbar,
+    NSToolbarItem,
     NSMutableParagraphStyle,
     NSParagraphStyleAttributeName,
     NSLineBreakByTruncatingTail,
@@ -47,23 +51,25 @@ from AppKit import (
     NSWindowStyleMaskClosable,
     NSWindowStyleMaskMiniaturizable,
     NSWindowStyleMaskTitled,
+    NSWindowToolbarStylePreference,
 )
-from Foundation import NSAttributedString, NSObject, NSTimer, NSValue
+from AppKit import NSWorkspace
+from Foundation import (NSAttributedString, NSObject, NSTimer, NSURL,
+                        NSValue)
 from Quartz import CABasicAnimation, CATransform3DIdentity
 
 from .config import (
     COMMON_LANGUAGES,
     native_name,
     LANGUAGES,
-    LANGUAGE_NAMES,
-    ROMANIZABLE,
+    match_language,
     config,
 )
 from .i18n import t
 from . import overlay as overlay_mod
 from .overlay import (GLASS_AVAILABLE, GLASS_CORNER, GLASS_CORNER_CURVE,
                       GLASS_CORNER_MAX_SHARE, SAVED_PREFIX, _overflow_mode)
-from . import launcher, palette, textproc
+from . import backdrop, launcher, palette, textproc, updates
 
 WIDTH = 560
 HEIGHT = 620
@@ -72,6 +78,12 @@ ROW_H = 30
 # Wide enough for the longest English label at two indents. Korean says
 # most of these in fewer characters, so it was sized for the wrong language.
 LABEL_W = 215
+# A switch is 50pt wide and its label is often 30pt. Sending both to the
+# ends of a 215pt column left a hand's width of nothing between the words
+# and the thing they name, and the eye had to cross it on every row. A
+# switch now sits just past its own label instead; sliders and popups still
+# line up on the column, because those are what a straight edge is for.
+SWITCH_GAP = 14
 INDENT = 20        # one step of "this belongs to the line above"
 CARD_PAD = 14      # breathing room inside a group's panel
 CARD_RADIUS = 10
@@ -88,6 +100,7 @@ PREVIEW_KEYS = {
     # under each line — every one of those has to redraw them.
     "glass", "corner", "lyric_overflow", "lyric_max_lines",
     "translate_enabled", "romanize_enabled", "target_lang",
+    "sub_font_size", "glass_clear", "glass_tint_alpha",
 }
 
 # What each preset looks like on the two curve sliders, so switching presets
@@ -137,7 +150,10 @@ MOTION_PRESETS = [
 # timer, driven by the overlay's own animations so what you see here is
 # literally what the lyrics will do.
 MOTION_STEP = 40
-MOTION_DEMO_H = 3 * MOTION_STEP + 12
+# The top row used to start flush against the popup above it, so the sample
+# read as spilling out of the control rather than sitting under it.
+MOTION_TOP_PAD = 16
+MOTION_DEMO_H = 3 * MOTION_STEP + 12 + MOTION_TOP_PAD
 MOTION_ROW_ALPHA = [0.42, 1.0, 0.55, 0.0]
 MOTION_ROW_SCALE = [0.72, 1.0, 0.72, 0.72]
 MOTION_BASE_SIZE = 21
@@ -155,10 +171,26 @@ CORNERS = [
     ("bottom-left", "왼쪽 아래", "Bottom left"),
 ]
 
-APP_VERSION = "1.0.0"
+def app_version():
+    """The running build's version, read from the bundle where there is one.
+
+    It used to be spelled out here as well as in setup.py, so the About line
+    could — and would — disagree with the app it was describing.
+    """
+    return updates.current_version() or "dev"
 
 # Order of the tabs, so code can name one without naming its label.
 LYRICS_TAB, LOOK_TAB, GENERAL_TAB = 0, 1, 2
+# The toolbar carries the tabs now. A centred NSTabView pill is what
+# System Preferences looked like in 2013; every settings window Apple ships
+# today puts its sections in the toolbar, and the window reads a decade
+# younger for the change.
+TAB_IDS = ("lyrics", "look", "general")
+TAB_SYMBOLS = {
+    "lyrics": "quote.bubble",
+    "look": "paintpalette",
+    "general": "gearshape",
+}
 
 # How small and how large 번역·발음 크기 may go. The slider and the size that
 # follows 가사 크기 read the same pair, so the linked value can never land
@@ -167,6 +199,8 @@ SUB_SIZE_RANGE = (8, 24)
 
 DEMO_ROW_H = 36
 DEMO_WRAP_ROW_H = 62      # room for a line that folds onto a second row
+DEMO_LINE_GAP = 2         # matches the overlay's LINE_GAP
+DEMO_GROUP_ROW_H = 78     # a lyric with a pronunciation and a translation
 DEMO_PILL_PAD_X = 12
 DEMO_PILL_PAD_Y = 4
 DEMO_EDGE = 14            # keeps the pill clear of the panel edge
@@ -269,17 +303,73 @@ class SettingsWindow(NSObject):
         window.setTitle_(t("가사 오버레이 설정", "Lyrics Overlay Settings"))
         window.setReleasedWhenClosed_(False)
 
-        tabs = NSTabView.alloc().initWithFrame_(NSMakeRect(0, 0, WIDTH, HEIGHT))
-        for title, populate in self._tab_specs():
-            tabs.addTabViewItem_(self._make_tab(title, populate))
-
-        window.setContentView_(tabs)
+        window.setContentView_(self._make_tab_view())
+        self._install_toolbar(window)
         window.center()
         # Built at launch but not shown; activating the app would otherwise
         # pull this forward alongside whatever the user actually opened.
         window.orderOut_(None)
         self.window = window
         self._sync_enabled_states()
+
+    @objc.python_method
+    def _make_tab_view(self):
+        """The pages, with no tab strip of their own — the toolbar has it."""
+        tabs = NSTabView.alloc().initWithFrame_(NSMakeRect(0, 0, WIDTH, HEIGHT))
+        tabs.setTabViewType_(NSNoTabsNoBorder)
+        for title, populate in self._tab_specs():
+            tabs.addTabViewItem_(self._make_tab(title, populate))
+        return tabs
+
+    @objc.python_method
+    def _install_toolbar(self, window):
+        toolbar = NSToolbar.alloc().initWithIdentifier_("settings")
+        toolbar.setDelegate_(self)
+        toolbar.setAllowsUserCustomization_(False)
+        toolbar.setSelectedItemIdentifier_(TAB_IDS[0])
+        window.setToolbar_(toolbar)
+        # Centres the items and drops the title, the way the system's own
+        # settings windows are laid out. Missing on macOS 10, where the
+        # toolbar simply renders in the older style.
+        try:
+            window.setToolbarStyle_(NSWindowToolbarStylePreference)
+        except AttributeError:      # pragma: no cover - older macOS
+            pass
+        self.toolbar = toolbar
+
+    # ------------------------------------------------------ toolbar source
+
+    def toolbarAllowedItemIdentifiers_(self, toolbar):
+        return list(TAB_IDS)
+
+    def toolbarDefaultItemIdentifiers_(self, toolbar):
+        return list(TAB_IDS)
+
+    def toolbarSelectableItemIdentifiers_(self, toolbar):
+        return list(TAB_IDS)
+
+    def toolbar_itemForItemIdentifier_willBeInsertedIntoToolbar_(
+            self, toolbar, identifier, inserting):
+        index = TAB_IDS.index(identifier)
+        title = self._tab_specs()[index][0]
+        item = NSToolbarItem.alloc().initWithItemIdentifier_(identifier)
+        item.setLabel_(title)
+        item.setPaletteLabel_(title)
+        icon = NSImage.imageWithSystemSymbolName_accessibilityDescription_(
+            TAB_SYMBOLS[identifier], title
+        )
+        if icon is not None:
+            item.setImage_(icon)
+        item.setTarget_(self)
+        item.setAction_("selectTab:")
+        return item
+
+    def selectTab_(self, sender):
+        identifier = sender.itemIdentifier()
+        if identifier in TAB_IDS:
+            self.window.contentView().selectTabViewItemAtIndex_(
+                TAB_IDS.index(identifier)
+            )
 
     @objc.python_method
     def _rebuild_tabs(self):
@@ -305,9 +395,7 @@ class SettingsWindow(NSObject):
         self.demos = []
         self.motion_demos = []
 
-        fresh = NSTabView.alloc().initWithFrame_(NSMakeRect(0, 0, WIDTH, HEIGHT))
-        for title, populate in self._tab_specs():
-            fresh.addTabViewItem_(self._make_tab(title, populate))
+        fresh = self._make_tab_view()
         self.window.setContentView_(fresh)
         if 0 <= selected < fresh.numberOfTabViewItems():
             fresh.selectTabViewItemAtIndex_(selected)
@@ -408,23 +496,35 @@ class SettingsWindow(NSObject):
                  "Lyrics tab."))
 
         b.section(t("앱", "About"))
-        self.controls["auto_update"] = b.switch(
-            t("새 버전이 나오면 알려주기", "Tell me about new versions"),
-            config.get("auto_update"), self, "toggleAutoUpdate:",
-        )
-        b.note(t("하루에 한 번 확인합니다. 받은 앱이 같은 개발자의 서명을 "
-                 "갖고 있을 때만 설치합니다.",
-                 "Checked once a day. A download is only installed when it "
-                 "carries the same developer's signature as this app."))
+        # Offered only when this build has somewhere to ask. Left on with no
+        # feed behind it, the switch promised a check that could not happen.
+        if updates.configured():
+            self.controls["auto_update"] = b.switch(
+                t("새 버전이 나오면 알려주기", "Tell me about new versions"),
+                config.get("auto_update"), self, "toggleAutoUpdate:",
+            )
+            b.note(t("하루에 한 번 확인합니다. 받은 앱이 같은 개발자의 서명을 "
+                     "갖고 있을 때만 설치합니다.",
+                     "Checked once a day. A download is only installed when "
+                     "it carries the same developer's signature as this app."))
 
         b.buttons(
             t("둘러보기", "The tour"),
             [(t("처음부터 다시 보기", "Show it again"), "replayTutorial:")],
             self,
         )
-        b.note(t(f"버전 {APP_VERSION}\n"
+        b.buttons(
+            t("설정", "Settings"),
+            [(t("모두 기본값으로", "Reset everything"), "resetSettings:")],
+            self,
+        )
+        b.note(t("바꾼 것을 전부 처음 상태로 되돌립니다. 저장한 움직임과 "
+                 "'내가 아는 언어' 도 함께 초기화됩니다.",
+                 "Puts every setting back the way it shipped, including "
+                 "saved motions and the languages you marked as known."))
+        b.note(t(f"버전 {app_version()}\n"
                  "문제가 생기면 기록이 ~/Library/Logs/SpotifyLyrics.log 에 남습니다.",
-                 f"Version {APP_VERSION}\n"
+                 f"Version {app_version()}\n"
                  "If something goes wrong, the log is at "
                  "~/Library/Logs/SpotifyLyrics.log"))
 
@@ -470,6 +570,24 @@ class SettingsWindow(NSObject):
                      "model and it appears here, reading the whole song."),
                    indent=INDENT)
 
+        # The online translator is an endpoint Google does not publish and
+        # does throttle. When it shuts, every line under every lyric goes
+        # blank — which used to be the only thing anybody was told about it.
+        trouble = textproc.last_error()
+        if trouble == textproc.ERROR_LIMIT:
+            b.note(t("지금 온라인 번역기가 요청을 거절하고 있습니다. 잠시 뒤 "
+                     "저절로 다시 시도합니다. 자주 겪는다면 Ollama 를 쓰는 "
+                     "쪽이 확실합니다.",
+                     "The online translator is turning requests away right "
+                     "now. It retries on its own shortly. If you hit this "
+                     "often, a local model is the dependable answer."),
+                   indent=INDENT)
+        elif trouble == textproc.ERROR_OFFLINE:
+            b.note(t("온라인 번역기에 닿지 못했습니다. 인터넷 연결을 "
+                     "확인해 주세요.",
+                     "The online translator could not be reached. Check the "
+                     "network connection."), indent=INDENT)
+
         self.controls["romanize_enabled"] = b.switch(
             t("읽는 법 (로마자)", "Pronunciation"),
             config.get("romanize_enabled"), self, "toggleRomanize:",
@@ -480,7 +598,8 @@ class SettingsWindow(NSObject):
             "toggleRomCurrentOnly:", indent=INDENT,
         )
         self.reading_demo = b.demo(
-            [(READING_SAMPLE, 20, 1.0), ("", 13, 0.7), ("", 13, 0.7)]
+            [(READING_SAMPLE, 20, 1.0), ("", 13, 0.7), ("", 13, 0.7)],
+            row_h=DEMO_GROUP_ROW_H, group=True,
         )
         b.note(t("%d개 언어에서 됩니다 — 일본어·중국어·한국어는 정밀하게, "
                  "나머지는 대략적으로." % len(textproc.available_romanizers()),
@@ -620,6 +739,21 @@ class SettingsWindow(NSObject):
                  "Dark type over a bright screen and the other way round, "
                  "judged for each line on its own — so one line crossing a "
                  "white window still reads."))
+        if config.get("adaptive_contrast") and not backdrop.can_capture():
+            # Without the permission this cannot work at all, and the way it
+            # fails is pale text on a white desktop — the app looked broken
+            # rather than unpermitted.
+            self.controls["grant_screen"] = b.buttons(
+                t("화면 기록 권한 없음", "No screen-recording permission"),
+                [(t("권한 요청하기", "Ask for it"), "requestScreen:")],
+                self, indent=INDENT,
+            )
+            b.note(t("이 권한이 없으면 뒤 화면 밝기를 읽지 못해 밝은 배경에서 "
+                     "글자가 안 보일 수 있습니다. 유리 배경을 켜는 것으로도 "
+                     "가릴 수 있습니다.",
+                     "Without it the brightness behind the words cannot be "
+                     "read, so light desktops can swallow the type. Turning "
+                     "the glass on covers for it too."), indent=INDENT)
 
         self.controls["text_gradient"] = b.switch(
             t("그라데이션", "Gradient"),
@@ -636,6 +770,7 @@ class SettingsWindow(NSObject):
         self.controls["custom_color"] = b.color(
             t("직접 고른 색", "Your colour"), config.get("custom_color"),
             self, "changeCustomColor:", indent=2 * INDENT,
+            key="custom_color_label",
         )
         b.note(t("앨범 커버에서 최대 5가지 색을 뽑아 씁니다. 곡마다 달라집니다.",
                  "Up to five colours are lifted from the album art, so every "
@@ -653,7 +788,7 @@ class SettingsWindow(NSObject):
                 indent=INDENT,
             )
             self.style_boxes[code] = box
-            self.style_labels[code] = label
+            self.style_labels[code] = label      # (label, swatch)
         self.controls["gradient_angle"] = b.slider(
             t("각도", "Angle"), 0, 360, config.get("gradient_angle"),
             self, "changeGradientAngle:", key="gradient_angle", unit="°",
@@ -799,11 +934,7 @@ class SettingsWindow(NSObject):
         self._rebuild_tabs()
 
     def addKnownLang_(self, sender):
-        typed = sender.stringValue().strip()
-        code = next(
-            (c for c, name in LANGUAGES if name == typed or c == typed.lower()),
-            None,
-        )
+        code = match_language(sender.stringValue())
         if code is None or code in config.get("skip_langs"):
             return
         config.set("skip_langs", list(config.get("skip_langs")) + [code])
@@ -871,6 +1002,23 @@ class SettingsWindow(NSObject):
     def toggleAutoUpdate_(self, sender):
         config.set("auto_update", bool(sender.state()))
 
+    def resetSettings_(self, sender):
+        """Put everything back. Thirty-odd switches deserve one way out."""
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_(t("모든 설정을 기본값으로 되돌릴까요?",
+                                "Reset every setting?"))
+        alert.setInformativeText_(t(
+            "글꼴·색·움직임·언어를 포함해 바꾼 것이 모두 처음 상태로 "
+            "돌아갑니다. 되돌릴 수 없습니다.",
+            "Type, colour, motion and languages all go back to the way they "
+            "shipped. This cannot be undone."))
+        alert.addButtonWithTitle_(t("되돌리기", "Reset"))
+        alert.addButtonWithTitle_(t("취소", "Cancel"))
+        if alert.runModal() != NSAlertFirstButtonReturn:
+            return
+        config.reset()
+        self._rebuild_tabs()
+
     def replayTutorial_(self, sender):
         # The controller owns the tutorial window and the live overlay it
         # drives as a demo, so the request goes to whoever is handling
@@ -902,6 +1050,33 @@ class SettingsWindow(NSObject):
 
     def toggleAdaptive_(self, sender):
         config.set("adaptive_contrast", bool(sender.state()))
+        self._rebuild_tabs()
+
+    def requestScreen_(self, sender):
+        """Raise the system's own prompt, then say what happened.
+
+        macOS only shows this prompt once per app; after that the answer has
+        to be changed in System Settings, so both routes are offered.
+        """
+        backdrop.request_capture()
+        if backdrop.can_capture():
+            self._rebuild_tabs()
+            return
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_(t("시스템 설정에서 켜주세요",
+                                "Turn it on in System Settings"))
+        alert.setInformativeText_(t(
+            "개인정보 보호 및 보안 → 화면 기록 에서 이 앱을 켜신 뒤 "
+            "앱을 다시 열어주세요.",
+            "Privacy & Security → Screen Recording, switch this app on, "
+            "then reopen it."))
+        alert.addButtonWithTitle_(t("설정 열기", "Open Settings"))
+        alert.addButtonWithTitle_(t("나중에", "Later"))
+        if alert.runModal() == NSAlertFirstButtonReturn:
+            NSWorkspace.sharedWorkspace().openURL_(NSURL.URLWithString_(
+                "x-apple.systempreferences:com.apple.preference.security"
+                "?Privacy_ScreenCapture"
+            ))
 
     def toggleGradient_(self, sender):
         config.set("text_gradient", bool(sender.state()))
@@ -1010,11 +1185,18 @@ class SettingsWindow(NSObject):
         self._reload_motion_presets(select="custom")
 
     def advancePreview_(self, timer):
-        """Let the flowing style actually flow in the sample."""
+        """Let the moving styles actually move in the samples.
+
+        Every swatch on the 모양 tab animates, ticked or not — that is how
+        somebody decides whether to tick it — so this runs while that tab is
+        open rather than only when a moving style is already chosen.
+        """
         if not (self.window.isVisible() and config.get("text_gradient")):
             return
-        if not any(code in palette.ANIMATED_STYLES
-                   for code in config.get("gradient_pool")):
+        tabs = self.window.contentView()
+        on_look = tabs.indexOfTabViewItem_(tabs.selectedTabViewItem()) == LOOK_TAB
+        if not on_look and not any(code in palette.ANIMATED_STYLES
+                                   for code in config.get("gradient_pool")):
             return
         self.preview_phase = (self.preview_phase + 1 / 60.0) % 1.0
         self._repaint_previews()
@@ -1041,17 +1223,24 @@ class SettingsWindow(NSObject):
     def _repaint_previews(self):
         for block in self.demos:
             block.refresh(self.preview_phase)
-        for code, label in self.style_labels.items():
+        for code, (label, swatch) in self.style_labels.items():
             label.configure(style_title(
                 style_label(code), code, self.preview_phase
             ))
+            swatch.setImage_(gradient_swatch(code, self.preview_phase))
         self._sync_reading_demo()
 
     @objc.python_method
     def _on_config_change(self, key):
         """Keep the samples honest as the settings move."""
-        if key in PREVIEW_KEYS:
+        if key is None or key in PREVIEW_KEYS:
             self._repaint_previews()
+        if key in (None, "enabled") and "enabled" in self.controls:
+            # Toggled from the menu bar, this switch used to keep showing
+            # the old answer until the window was rebuilt.
+            self.controls["enabled"].setState_(
+                1 if config.get("enabled") else 0
+            )
 
     # -------------------------------------------------------------- helpers
 
@@ -1088,11 +1277,12 @@ class SettingsWindow(NSObject):
     @objc.python_method
     def _suggested_name(self):
         used = {s["name"] for s in config.get("saved_motions")}
+        stem = t("내 설정", "My motion")
         for n in range(1, 100):
-            candidate = f"내 설정 {n}"
+            candidate = f"{stem} {n}"
             if candidate not in used:
                 return candidate
-        return t("내 설정", "My motion")
+        return stem
 
     @objc.python_method
     def _reload_motion_presets(self, select=None):
@@ -1120,12 +1310,16 @@ class SettingsWindow(NSObject):
         if block is None:
             return
         rom, trans = _reading_sample()
+        # The sub-lines follow 번역·발음 크기 against 가사 크기, the way the
+        # overlay does, so dragging either slider moves this sample too.
+        ratio = config.get("sub_font_size") / max(config.get("font_size"), 1)
+        sub_size = max(9, round(20 * ratio))
         lines = [(READING_SAMPLE, 20, 1.0)]
         if config.get("romanize_enabled"):
-            lines.append((rom, 13, 0.7))
+            lines.append((rom, sub_size, 0.7))
         if config.get("translate_enabled"):
-            lines.append((trans, 13, 0.7))
-        if [l[0] for l in lines] != [l[0] for l in block.lines]:
+            lines.append((trans, sub_size, 0.7))
+        if lines != block.lines:
             block.set_lines(lines)
 
     @objc.python_method
@@ -1142,15 +1336,29 @@ class SettingsWindow(NSObject):
         self.controls["glass_clear"].setEnabled_(glass)
         self.controls["glass_tint_alpha"].setEnabled_(glass)
 
+        # "몇 줄까지" only means anything while long lines are being wrapped.
+        # Left live in the other two modes it was a slider that moved and
+        # changed nothing on screen.
+        self.controls["lyric_max_lines"].setEnabled_(
+            _overflow_mode() == "wrap"
+        )
+
         gradient_on = config.get("text_gradient")
         pool = config.get("gradient_pool")
         self.controls["gradient_source"].setEnabled_(gradient_on)
-        self.controls["custom_color"].setEnabled_(
-            gradient_on and config.get("gradient_source") == "custom"
-        )
+        custom = gradient_on and config.get("gradient_source") == "custom"
+        self.controls["custom_color"].setEnabled_(custom)
+        # A disabled colour well is still a 490pt slab and reads as an empty
+        # field somebody forgot to fill in. It only belongs on screen when
+        # there is a colour to pick.
+        self.controls["custom_color"].setHidden_(not custom)
+        label = self.value_labels.get("custom_color_label")
+        if label is not None:
+            label[0].setHidden_(not custom)
         for code, box in self.style_boxes.items():
             box.setEnabled_(gradient_on)
-            self.style_labels[code].setAlphaValue_(1.0 if gradient_on else 0.35)
+            for view in self.style_labels[code]:
+                view.setAlphaValue_(1.0 if gradient_on else 0.35)
         # The ones that spread from a centre have no direction to set.
         self.controls["gradient_angle"].setEnabled_(
             gradient_on and any(code in ANGLED_STYLES for code in pool)
@@ -1173,18 +1381,27 @@ class SettingsWindow(NSObject):
 
 
 class _Builder:
-    """Lays controls out top-down, then flips into a bottom-up doc view."""
+    """Lays controls out top-down, then flips into a bottom-up doc view.
+
+    `width` is the page; `inner` is the room inside a card, which is what
+    every row actually gets. Two widgets used to build themselves against
+    the page and then be handed a card-sized frame — 28pt narrower — so
+    their contents hung over the card's right edge, in full view, on two
+    different tabs.
+    """
 
     def __init__(self, width):
         self.width = width
+        self.inner = width - 2 * PAD - 2 * CARD_PAD
         self.rows = []
         self.sections = [(None, self.rows)]
         self.value_labels = {}
         self.demos = []
         self.motion_demos = []
 
-    def _add(self, height, view, extra=None, value=None, indent=0):
-        self.rows.append((height, view, extra, value, indent))
+    def _add(self, height, view, extra=None, value=None, indent=0,
+             beside=False):
+        self.rows.append((height, view, extra, value, indent, beside))
         return view
 
     def section(self, title):
@@ -1219,7 +1436,9 @@ class _Builder:
         control.setState_(1 if value else 0)
         control.setTarget_(target)
         control.setAction_(action)
-        self._add(ROW_H, label, control, indent=indent)
+        # `beside` puts it next to the words rather than out on the control
+        # column, which for a 50pt switch meant a hand's width of nothing.
+        self._add(ROW_H, label, control, indent=indent, beside=True)
         return control
 
     def checkbox(self, title, value, target, action, indent=0):
@@ -1234,7 +1453,7 @@ class _Builder:
 
     def style_choice(self, code, name, value, target, action, indent=0):
         """One gradient shape, written in the colours it would produce."""
-        width = self.width - 2 * PAD - indent
+        width = self.inner - indent
         row = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, width, 24))
         box = NSButton.alloc().initWithFrame_(NSMakeRect(0, 1, 20, 22))
         box.setButtonType_(NSButtonTypeSwitch)
@@ -1242,14 +1461,24 @@ class _Builder:
         box.setState_(1 if value else 0)
         box.setTarget_(target)
         box.setAction_(action)
+        # The name written in its own gradient was the whole idea, and at
+        # 13pt it could not carry it: ten rows came out as ten near-identical
+        # pink lines, and no two shapes were tellable apart. A strip of the
+        # real thing, wide enough for the shape to happen in, is what makes
+        # the choice a choice.
+        swatch = NSImageView.alloc().initWithFrame_(
+            NSMakeRect(width - SWATCH_W - 2, 5, SWATCH_W, SWATCH_H)
+        )
+        swatch.setImage_(gradient_swatch(code))
         label = _GradientLabel.alloc().initWithFrame_(
-            NSMakeRect(22, 0, width - 22, 24)
+            NSMakeRect(22, 0, width - 22 - SWATCH_W - 10, 24)
         )
         label.configure(style_title(name, code), box)
         row.addSubview_(box)
         row.addSubview_(label)
+        row.addSubview_(swatch)
         self._add(26, row, indent=indent)
-        return box, label
+        return box, (label, swatch)
 
     def popup(self, title, options, index, target, action, indent=0):
         label = NSTextField.labelWithString_(title)
@@ -1284,7 +1513,7 @@ class _Builder:
         return control
 
     def demo(self, lines, row_h=DEMO_ROW_H, follow_overflow=False,
-             credit=False):
+             credit=False, group=False):
         """A block of sample lyrics drawn the way the overlay would draw them.
 
         Reading a description of "줄바꿈" tells you less than seeing the
@@ -1292,11 +1521,13 @@ class _Builder:
         gets one of these underneath it.
         """
         fields = []
-        for _ in range(max(len(lines), 1)):
+        # A group is one lyric with its sub-lines: one row, one pill, the
+        # way the overlay draws it.
+        for _ in range(1 if group else max(len(lines), 1)):
             field = _DemoRow.alloc().initWithFrame_(NSMakeRect(0, 0, 10, 10))
             fields.append(field)
             self._add(row_h, field)
-        block = _DemoBlock(fields, lines, follow_overflow, credit)
+        block = _DemoBlock(fields, lines, follow_overflow, credit, group)
         self.demos.append(block)
         return block
 
@@ -1307,7 +1538,7 @@ class _Builder:
         stop' and 'overshoots slightly' read the same on paper — so the tab
         shows the movement instead of naming it.
         """
-        demo = _MotionDemo(self.width - 2 * PAD, MOTION_DEMO_H)
+        demo = _MotionDemo(self.inner, MOTION_DEMO_H)
         self._add(MOTION_DEMO_H, demo.view)
         self.motion_demos.append(demo)
         return demo
@@ -1334,8 +1565,10 @@ class _Builder:
         self._add(ROW_H, label, control)
         return control
 
-    def color(self, title, hex_value, target, action, indent=0):
+    def color(self, title, hex_value, target, action, indent=0, key=None):
         label = NSTextField.labelWithString_(title)
+        if key:
+            self.value_labels[key] = (label, "")
         control = NSColorWell.alloc().init()
         control.setColor_(
             NSColor.colorWithCalibratedRed_green_blue_alpha_(
@@ -1349,7 +1582,7 @@ class _Builder:
 
     def buttons(self, title, specs, target, indent=0):
         label = NSTextField.labelWithString_(title)
-        width = self.width - PAD - LABEL_W - PAD
+        width = self.inner - LABEL_W
         row = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, width, ROW_H - 8))
 
         each = (width - 8 * (len(specs) - 1)) / len(specs)
@@ -1402,12 +1635,31 @@ class _Builder:
     def _fill_card(self, card, rows, card_w):
         inner = card_w - 2 * CARD_PAD
         y = CARD_PAD
-        for height, view, extra, value, indent in rows:
+        for height, view, extra, value, indent, beside in rows:
             if extra is None:
                 view.setFrame_(NSMakeRect(
                     CARD_PAD + indent, y, inner - indent, height - 6
                 ))
                 card.addSubview_(view)
+                y += height
+                continue
+
+            if beside:
+                # The label takes exactly the room its words need and the
+                # control follows it. Nothing here belongs on the column:
+                # a switch is read together with its own label, not against
+                # the sliders three rows down.
+                text_w = math.ceil(view.attributedStringValue().size().width) + 2
+                text_w = min(text_w, inner - indent - 60)
+                view.setFrame_(
+                    NSMakeRect(CARD_PAD + indent, y + 4, text_w, height - 8)
+                )
+                card.addSubview_(view)
+                extra.setFrame_(NSMakeRect(
+                    CARD_PAD + indent + text_w + SWITCH_GAP, y + 4,
+                    52, height - 8,
+                ))
+                card.addSubview_(extra)
                 y += height
                 continue
 
@@ -1438,32 +1690,27 @@ PREVIEW_STOPS = [(0.98, 0.62, 0.42), (0.94, 0.44, 0.55), (0.55, 0.45, 0.88)]
 SWATCH_W, SWATCH_H = 46, 13
 
 
-def gradient_swatch(style, phase=0.0):
+def gradient_swatch(style, phase=0.0, width=None, height=None):
+    """A strip drawn exactly the way that style paints lyrics.
+
+    Sized by the caller: the settings rows have room for a small chip, the
+    tour has room for a proper band, and a shape like 오로라 or 물결 needs
+    the width to be recognisable at all.
+    """
+    width = int(width or SWATCH_W)
+    height = int(height or SWATCH_H)
+    image = NSImage.alloc().initWithSize_(NSMakeSize(width, height))
+    image.lockFocus()
+    NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+        NSMakeRect(0, 0, width, height), height / 2, height / 2
+    ).addClip()
     if style == "solid":
-        return _solid_swatch()
-
-    """A small strip drawn exactly the way that style paints lyrics."""
-    image = NSImage.alloc().initWithSize_(NSMakeSize(SWATCH_W, SWATCH_H))
-    image.lockFocus()
-    NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-        NSMakeRect(0, 0, SWATCH_W, SWATCH_H), SWATCH_H / 2, SWATCH_H / 2
-    ).addClip()
-    palette.gradient_color(
-        SWATCH_W, SWATCH_H, PREVIEW_STOPS, style=style, phase=phase
-    ).setFill()
-    NSBezierPath.fillRect_(NSMakeRect(0, 0, SWATCH_W, SWATCH_H))
-    image.unlockFocus()
-    return image
-
-
-def _solid_swatch():
-    image = NSImage.alloc().initWithSize_(NSMakeSize(SWATCH_W, SWATCH_H))
-    image.lockFocus()
-    NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-        NSMakeRect(0, 0, SWATCH_W, SWATCH_H), SWATCH_H / 2, SWATCH_H / 2
-    ).addClip()
-    palette.solid_color(PREVIEW_STOPS[0]).setFill()
-    NSBezierPath.fillRect_(NSMakeRect(0, 0, SWATCH_W, SWATCH_H))
+        palette.solid_color(PREVIEW_STOPS[0]).setFill()
+    else:
+        palette.gradient_color(
+            width, height, PREVIEW_STOPS, style=style, phase=phase
+        ).setFill()
+    NSBezierPath.fillRect_(NSMakeRect(0, 0, width, height))
     image.unlockFocus()
     return image
 
@@ -1489,11 +1736,16 @@ def style_title(name, style, phase=0.0):
 
 
 def preview_text(sample, size=None, centered=False, phase=0.0,
-                 align=None, truncate=False, solid=False):
+                 align=None, truncate=False, solid=False, sub=False):
     """The sample lyric, rendered with the settings as they stand."""
     size = size or config.get("font_size")
     family = config.get("font_family")
     bold = config.get("font_bold")
+
+    # A sub-line is never set in the bold weight, the same way the overlay
+    # sets it.
+    if sub:
+        bold = False
 
     font = None
     if family:
@@ -1503,7 +1755,10 @@ def preview_text(sample, size=None, centered=False, phase=0.0,
     if font is None:
         font = NSFont.systemFontOfSize_weight_(size, 0.23 if bold else 0.0)
 
-    if solid:
+    if sub:
+        color = palette.sub_color(PREVIEW_STOPS, True,
+                                  glass=bool(config.get("glass")))
+    elif solid:
         # Credits are printed flat, the way the overlay prints them.
         color = palette.solid_color(PREVIEW_STOPS[0])
     elif config.get("text_gradient"):
@@ -1532,28 +1787,6 @@ def preview_text(sample, size=None, centered=False, phase=0.0,
     return NSAttributedString.alloc().initWithString_attributes_(sample, attrs)
 
 
-def styled_sample(sample, size, style, phase=0.0, dark=True, glass=False,
-                  centered=True):
-    """Sample text painted the way one particular setting would paint it."""
-    font = NSFont.systemFontOfSize_(size)
-    stops = palette.gradient_stops(dark, "album", config.get("custom_color"),
-                                   None, glass=glass)
-    if style == "solid":
-        color = palette.solid_color(stops[0])
-    else:
-        color = palette.gradient_color(
-            420, size + 8, PREVIEW_STOPS if not glass else PREVIEW_STOPS,
-            angle=0.0, style=style, phase=phase,
-        )
-
-    attrs = {NSFontAttributeName: font, NSForegroundColorAttributeName: color}
-    if centered:
-        paragraph = NSMutableParagraphStyle.alloc().init()
-        paragraph.setAlignment_(NSTextAlignmentCenter)
-        attrs[NSParagraphStyleAttributeName] = paragraph
-    return NSAttributedString.alloc().initWithString_attributes_(sample, attrs)
-
-
 class _DemoRow(NSView):
     """One sample line, drawn where and how the overlay would draw it.
 
@@ -1564,7 +1797,19 @@ class _DemoRow(NSView):
 
     @objc.python_method
     def configure(self, attributed, mode="none"):
-        self._attributed = attributed
+        self.configure_group([attributed] if attributed is not None else [],
+                             mode)
+
+    @objc.python_method
+    def configure_group(self, lines, mode="none"):
+        """One lyric and the sub-lines that share its pill.
+
+        The overlay measures a line together with its pronunciation and its
+        translation and puts one pane behind the three of them. This drew a
+        pane per line, so the sample promised a shape the app never makes —
+        on the one panel whose whole job is "this is what you will get".
+        """
+        self._lines = [a for a in lines if a is not None and a.length()]
         self._mode = mode
         self.setNeedsDisplay_(True)
 
@@ -1574,38 +1819,59 @@ class _DemoRow(NSView):
         return self.bounds().size.width - 2 * (DEMO_EDGE + DEMO_PILL_PAD_X)
 
     def drawRect_(self, rect):
-        attributed = getattr(self, "_attributed", None)
-        if attributed is None or not attributed.length():
+        lines = getattr(self, "_lines", None)
+        if not lines:
+            self._place_pill(None)
             return
 
         bounds = self.bounds()
         room = self.text_room()
-        if getattr(self, "_mode", "none") == "wrap":
-            box = attributed.boundingRectWithSize_options_(
-                NSMakeSize(room, 1000), NSStringDrawingUsesLineFragmentOrigin
-            )
-            width, height = min(box.size.width, room), box.size.height
-        else:
-            # A single line ignores the width it is given, so ask for the
-            # natural size and clamp — that is what gets truncated.
-            size = attributed.size()
-            width, height = min(size.width, room), size.height
+        wrap = getattr(self, "_mode", "none") == "wrap"
 
-        if _demo_aligns_right():
-            x = bounds.size.width - DEMO_EDGE - DEMO_PILL_PAD_X - width
-        else:
-            x = DEMO_EDGE + DEMO_PILL_PAD_X
-        y = (bounds.size.height - height) / 2
+        measured = []
+        for attributed in lines:
+            if wrap:
+                box = attributed.boundingRectWithSize_options_(
+                    NSMakeSize(room, 1000),
+                    NSStringDrawingUsesLineFragmentOrigin,
+                )
+                measured.append(
+                    (attributed, min(box.size.width, room), box.size.height)
+                )
+            else:
+                # A single line ignores the width it is given, so ask for the
+                # natural size and clamp — that is what gets truncated.
+                size = attributed.size()
+                measured.append(
+                    (attributed, min(size.width, room), size.height)
+                )
+
+        widest = max(w for _, w, _ in measured)
+        total = (sum(h for _, _, h in measured)
+                 + DEMO_LINE_GAP * (len(measured) - 1))
+        top = (bounds.size.height + total) / 2
 
         if config.get("glass") and GLASS_AVAILABLE:
+            right = (bounds.size.width - DEMO_EDGE - DEMO_PILL_PAD_X
+                     if _demo_aligns_right() else None)
+            left = (right - widest if right is not None
+                    else DEMO_EDGE + DEMO_PILL_PAD_X)
             self._place_pill(NSMakeRect(
-                x - DEMO_PILL_PAD_X, y - DEMO_PILL_PAD_Y,
-                width + 2 * DEMO_PILL_PAD_X, height + 2 * DEMO_PILL_PAD_Y,
+                left - DEMO_PILL_PAD_X, top - total - DEMO_PILL_PAD_Y,
+                widest + 2 * DEMO_PILL_PAD_X, total + 2 * DEMO_PILL_PAD_Y,
             ))
         else:
             self._place_pill(None)
 
-        attributed.drawInRect_(NSMakeRect(x, y, width, height))
+        y = top
+        for attributed, width, height in measured:
+            y -= height
+            if _demo_aligns_right():
+                x = bounds.size.width - DEMO_EDGE - DEMO_PILL_PAD_X - width
+            else:
+                x = DEMO_EDGE + DEMO_PILL_PAD_X
+            attributed.drawInRect_(NSMakeRect(x, y, width, height))
+            y -= DEMO_LINE_GAP
 
     @objc.python_method
     def _place_pill(self, rect):
@@ -1741,7 +2007,7 @@ class _MotionDemo:
         self.stack.setWantsLayer_(True)
         self.view.addSubview_(self.stack)
         self.rows = []
-        top = height - MOTION_STEP
+        top = height - MOTION_STEP - MOTION_TOP_PAD
         for i in range(3):
             row = NSView.alloc().initWithFrame_(
                 NSMakeRect(0, top - i * MOTION_STEP, width, MOTION_STEP)
@@ -1802,11 +2068,13 @@ class _MotionDemo:
 class _DemoBlock:
     """Sample lines that redraw themselves whenever a setting moves."""
 
-    def __init__(self, fields, lines, follow_overflow=False, credit=False):
+    def __init__(self, fields, lines, follow_overflow=False, credit=False,
+                 group=False):
         self.fields = fields
         self.lines = list(lines)
         self.follow_overflow = follow_overflow
         self.credit = credit
+        self.group = group
 
     def set_lines(self, lines):
         self.lines = list(lines)
@@ -1819,6 +2087,21 @@ class _DemoBlock:
             # sample has to as well.
             mode = "wrap"
         align = NSTextAlignmentRight if _demo_aligns_right() else NSTextAlignmentLeft
+
+        if self.group:
+            # Every line shares one pill, so they are drawn together and the
+            # first one is the lyric — the rest take the quiet sub treatment.
+            drawn = []
+            for i, (text, size, _) in enumerate(self.lines):
+                if not text:
+                    continue
+                drawn.append(preview_text(
+                    text, size, phase=phase, align=align, sub=(i > 0)
+                ))
+            self.fields[0].setAlphaValue_(1.0)
+            self.fields[0].configure_group(drawn, mode)
+            return
+
         for i, field in enumerate(self.fields):
             if i >= len(self.lines):
                 field.configure(None)
@@ -1873,27 +2156,37 @@ def _fit_size(text, size, room):
 
 
 READING_SAMPLE = "君の名前を呼ぶよ"
+# What the sample line means, for the two languages this interface speaks.
+# The panel runs the real pipeline first — that is the point of it — but the
+# online translator is throttled often enough that the row selling
+# translation routinely came up blank, on the one panel whose job is to show
+# that translation happens at all. A written-in reading is never wrong for a
+# line we chose ourselves.
+READING_GLOSS = {"ko": "너의 이름을 부를거야", "en": "I'll call out your name"}
 _reading_cache = {}
 
 
-def _reading_sample():
-    """What the app really produces for the sample line."""
+def reading_sample():
+    """What the app really produces for the sample line, or a known gloss."""
     if not _reading_cache:
         lang = textproc.line_language(READING_SAMPLE)
         rom = textproc.romanize_lines([READING_SAMPLE], lang)
         _reading_cache["rom"] = rom[0] if rom else ""
+        trans = ""
         try:
-            _reading_cache["trans"] = textproc.translate_lines(
+            trans = textproc.translate_lines(
                 [READING_SAMPLE], config.get("target_lang")
             )[0]
         except Exception:
-            _reading_cache["trans"] = ""
+            trans = ""
+        _reading_cache["trans"] = trans or READING_GLOSS.get(
+            config.get("target_lang"), READING_GLOSS["en"]
+        )
     return _reading_cache.get("rom", ""), _reading_cache.get("trans", "")
 
 
-def _screen_width():
-    from AppKit import NSScreen
-    return int(NSScreen.mainScreen().visibleFrame().size.width)
+# Kept as the private spelling too: the tour imports one of these names.
+_reading_sample = reading_sample
 
 
 def _preview_font_menu(popup, families):
@@ -1914,10 +2207,12 @@ def _preview_font_menu(popup, families):
 def _ask_for_name(default):
     """Prompt for a name. Returns None if the user backs out."""
     alert = NSAlert.alloc().init()
-    alert.setMessageText_("이름을 정해주세요")
-    alert.setInformativeText_("지금 설정한 움직임을 이 이름으로 저장합니다.")
-    alert.addButtonWithTitle_("저장")
-    alert.addButtonWithTitle_("취소")
+    alert.setMessageText_(t("이름을 정해주세요", "Give it a name"))
+    alert.setInformativeText_(t(
+        "지금 설정한 움직임을 이 이름으로 저장합니다.",
+        "The motion you have set now is saved under this name."))
+    alert.addButtonWithTitle_(t("저장", "Save"))
+    alert.addButtonWithTitle_(t("취소", "Cancel"))
 
     field = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 0, 240, 24))
     field.setStringValue_(default)

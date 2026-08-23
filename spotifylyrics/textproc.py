@@ -1,13 +1,108 @@
 """Language detection, translation, and romanization of lyric lines."""
 
+import hashlib
 import importlib.util
+import json
+import os
+import threading
 import time
 
 import requests
 
-from .config import NATIVE_NAMES
+from .config import CONFIG_DIR, NATIVE_NAMES
 
 TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
+
+# Google publishes no free translation API; `translate_a/single` is the
+# endpoint its own web page calls, and it throttles per address. A song is
+# several requests, so a listening afternoon reaches the limit and every
+# request after that comes back 429 — which used to mean an empty line
+# under every lyric, with nothing said about why.
+#
+# Two things follow from that. Answers are kept on disk, so the same song
+# is never paid for twice; and a refusal starts a cooldown that backs off,
+# so the app stops asking instead of hammering a door that is shut.
+CACHE_PATH = os.path.join(CONFIG_DIR, "translations.json")
+CACHE_LIMIT = 4000
+COOLDOWN_START = 60.0
+COOLDOWN_MAX = 900.0
+
+# Why translation last came back empty, for the settings window to show.
+ERROR_NONE, ERROR_LIMIT, ERROR_OFFLINE = None, "limit", "offline"
+_error = ERROR_NONE
+_cooldown_until = 0.0
+_cooldown_span = 0.0
+_cache = None
+_cache_dirty = False
+_cache_lock = threading.Lock()
+
+
+def last_error():
+    """`None`, `"limit"` or `"offline"` — why the last translation failed."""
+    return _error
+
+
+def rate_limited_for():
+    """Seconds left before the online translator is worth asking again."""
+    return max(0.0, _cooldown_until - time.monotonic())
+
+
+def _load_cache():
+    global _cache
+    if _cache is not None:
+        return _cache
+    try:
+        with open(CACHE_PATH, encoding="utf-8") as fh:
+            stored = json.load(fh)
+        _cache = stored if isinstance(stored, dict) else {}
+    except (OSError, ValueError):
+        _cache = {}
+    return _cache
+
+
+def _cache_key(text, target_lang):
+    digest = hashlib.sha1(text.encode("utf-8")).hexdigest()[:20]
+    return f"{target_lang}:{digest}"
+
+
+def _cached(text, target_lang):
+    with _cache_lock:
+        return _load_cache().get(_cache_key(text, target_lang))
+
+
+def _remember(text, target_lang, value):
+    global _cache_dirty
+    if not value:
+        return
+    with _cache_lock:
+        cache = _load_cache()
+        cache[_cache_key(text, target_lang)] = value
+        _cache_dirty = True
+
+
+def flush_cache():
+    """Write remembered translations out. Cheap when nothing changed."""
+    global _cache_dirty
+    with _cache_lock:
+        if not _cache_dirty or _cache is None:
+            return
+        cache = _cache
+        if len(cache) > CACHE_LIMIT:
+            # Nothing here is worth an LRU; the file exists to save a
+            # network round trip, and starting over costs one song.
+            cache = dict(list(cache.items())[-CACHE_LIMIT // 2:])
+            _cache.clear()
+            _cache.update(cache)
+        _cache_dirty = False
+        payload = dict(cache)
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        tmp = CACHE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        os.replace(tmp, CACHE_PATH)
+    except OSError:
+        pass
 
 # A local model, if the listener happens to run one. Sentence translators
 # render a song one line at a time and lose the sense of it — 「埃を払う」
@@ -203,34 +298,50 @@ def translate_lines(texts, target_lang, skip_langs=(), model=None):
     """
     # Blank lines get swallowed by the batch endpoint and knock the mapping
     # out of alignment, so translate only real lines and index back.
-    filled = [
+    wanted = [
         (i, t) for i, t in enumerate(texts)
         if t.strip() and line_language(t) not in skip_langs
     ]
     out = [""] * len(texts)
 
-    if model and filled:
+    if model and wanted:
         # The model reads every line, including the ones already in a
         # language the listener knows — that context is what it is for.
         whole = _translate_locally(
             [t for t in texts if t.strip()], target_lang, model
         )
         if whole is not None:
-            wanted = {i for i, _ in filled}
+            asked = {i for i, _ in wanted}
             spoken = [i for i, t in enumerate(texts) if t.strip()]
             for position, index in enumerate(spoken):
-                if index in wanted and position < len(whole):
+                if index in asked and position < len(whole):
                     out[index] = whole[position]
+                    _remember(texts[index], target_lang, out[index])
+            flush_cache()
             return out
 
+    # Lines we already have an answer for cost nothing. This is most of a
+    # replay, and on a rate-limited afternoon it is the difference between
+    # a song that reads and a song of blank lines.
+    remaining = []
+    for index, text in wanted:
+        hit = _cached(text, target_lang)
+        if hit:
+            out[index] = hit
+        else:
+            remaining.append((index, text))
+
     pos = 0
-    for chunk in _chunk_lines([t for _, t in filled]):
+    for chunk in _chunk_lines([t for _, t in remaining]):
         _, translated = _translate_chunk("\n".join(chunk), target_lang)
         if translated is not None and len(translated) == len(chunk):
-            for (idx, _), value in zip(filled[pos:pos + len(chunk)], translated):
+            for (idx, source), value in zip(remaining[pos:pos + len(chunk)],
+                                            translated):
                 out[idx] = value.strip()
+                _remember(source, target_lang, out[idx])
         pos += len(chunk)
 
+    flush_cache()
     return out
 
 
@@ -247,6 +358,12 @@ def _chunk_lines(texts, limit=1200):
 
 
 def _translate_chunk(text, target_lang):
+    global _error, _cooldown_until, _cooldown_span
+
+    if time.monotonic() < _cooldown_until:
+        # Still shut. Asking again only pushes the limit out further.
+        return None, None
+
     params = {
         "client": "gtx",
         "sl": "auto",
@@ -261,11 +378,25 @@ def _translate_chunk(text, target_lang):
             timeout=10,
             headers={"User-Agent": "Mozilla/5.0"},
         )
+        if r.status_code == 429:
+            _cooldown_span = min(
+                COOLDOWN_MAX, max(COOLDOWN_START, _cooldown_span * 2)
+            )
+            _cooldown_until = time.monotonic() + _cooldown_span
+            _error = ERROR_LIMIT
+            return None, None
         if r.status_code != 200:
+            _error = ERROR_OFFLINE
             return None, None
         data = r.json()
     except Exception:
+        _error = ERROR_OFFLINE
         return None, None
+
+    # A good answer ends the cooldown and clears the complaint.
+    _cooldown_span = 0.0
+    _cooldown_until = 0.0
+    _error = ERROR_NONE
 
     lang = data[2] if len(data) > 2 else None
     if not data or not data[0]:
