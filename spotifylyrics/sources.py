@@ -354,6 +354,61 @@ def artist_variants(artist):
     return out
 
 
+# Chinese is written two ways and the sources do not agree on which.
+# Spotify hands over 我是一隻魚 and 落日飛車; NetEase files 我是一只鱼 and
+# 落日飞车. Character by character those are 60% and 50% alike — just under
+# the bar — so a track that used to have lyrics stopped having them. What
+# the two spellings do share is the reading, and pypinyin is already here
+# for the pronunciation guide.
+#
+# Kana rules a string out: Japanese kanji would be read as Chinese and
+# could bridge two titles that have nothing to do with each other.
+_HAN = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+_KANA = re.compile(r"[\u3040-\u30ff]")
+_pinyin = None
+
+
+def _reading_key(text):
+    """How a Chinese string is said, or None when it is not Chinese."""
+    global _pinyin
+    if not text or _KANA.search(text) or not _HAN.search(text):
+        return None
+    if _pinyin is None:
+        try:
+            from pypinyin import lazy_pinyin
+            _pinyin = lazy_pinyin
+        except ImportError:                     # pragma: no cover
+            _pinyin = False
+    if not _pinyin:
+        return None
+    try:
+        return re.sub(r"[^0-9a-z]+", "", "".join(_pinyin(text)).casefold())
+    except Exception:
+        return None
+
+
+def _reading_match(a, b, direct):
+    """`direct`, raised to what the two readings say if they agree.
+
+    `a` is always the side Spotify gave us, and it is checked first on
+    purpose: pypinyin's tables cost 56MB and 63ms to load, and a search for
+    a Korean song routinely turns up Chinese-titled results. Reading `a`
+    first means only somebody actually playing Chinese music ever pays for
+    the dictionary.
+    """
+    ra = _reading_key(a)
+    if not ra:
+        return direct
+    rb = _reading_key(b)
+    if not rb:
+        return direct
+    if ra == rb:
+        return 1.0
+    if ra in rb or rb in ra:
+        return max(direct, 0.9)
+    return max(direct, difflib.SequenceMatcher(None, ra, rb).ratio())
+
+
 def _name_key(text):
     return re.sub(r"[^0-9a-z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3]+", "",
                   unicodedata.normalize("NFKC", text or "").casefold())
@@ -376,9 +431,10 @@ def artist_score(wanted, found):
     for a in ours:
         for b in theirs:
             if a in b or b in a:
-                best = max(best, 0.85)
+                pair = 0.85
             else:
-                best = max(best, difflib.SequenceMatcher(None, a, b).ratio())
+                pair = difflib.SequenceMatcher(None, a, b).ratio()
+            best = max(best, _reading_match(a, b, pair))
     return best
 
 
@@ -392,8 +448,8 @@ def title_score(wanted, found):
     # One inside the other covers "좋은 날" against "좋은 날 (Inst.)" and the
     # handful of releases that append a subtitle we did not strip.
     if a in b or b in a:
-        return 0.9
-    return difflib.SequenceMatcher(None, a, b).ratio()
+        return _reading_match(a, b, 0.9)
+    return _reading_match(a, b, difflib.SequenceMatcher(None, a, b).ratio())
 
 
 def fetch_lyrics(artist, title, album, duration, show_credits=False,
