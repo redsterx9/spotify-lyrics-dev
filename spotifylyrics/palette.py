@@ -137,6 +137,15 @@ PLAIN_LIGHT_BAND = (0.06, 0.30)
 GLASS_DARK_BAND = (0.52, 0.97)
 GLASS_LIGHT_BAND = (0.10, 0.44)
 
+# A pronunciation or a translation is there to be glanced at, not read
+# first. Given the same gradient and the same weight as the lyric above it,
+# it competes with that lyric — three lines of equal voice, all speaking at
+# once. These hold it to one flat colour off the song's own palette, at a
+# brightness inside the lyric's band rather than beside it.
+SUB_SATURATION = 0.42
+SUB_DARK_LEVEL = 0.66
+SUB_LIGHT_LEVEL = 0.34
+
 
 _stops_cache = {}
 
@@ -217,10 +226,24 @@ def _luminance(rgb):
     return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
 
 
-def _at_luminance(rgb, target, glass):
+def sub_color(stops, dark_background, glass=False):
+    """The quiet colour a sub-line is set in.
+
+    Drawn from the song's palette so it still belongs to the track, but
+    desaturated and held short of the lyric's brightness so the eye reaches
+    the sung line first.
+    """
+    base = stops[0] if stops else (1.0, 1.0, 1.0)
+    hue, sat, val = colorsys.rgb_to_hsv(*base)
+    muted = colorsys.hsv_to_rgb(hue, sat * SUB_SATURATION, val)
+    level = SUB_DARK_LEVEL if dark_background else SUB_LIGHT_LEVEL
+    return solid_color(_at_luminance(muted, level, glass, boost=False))
+
+
+def _at_luminance(rgb, target, glass, boost=True):
     """Restate a colour at a given brightness, keeping its hue."""
     hue, sat, val = colorsys.rgb_to_hsv(*rgb)
-    if sat > 0.05:
+    if boost and sat > 0.05:
         sat = min(1.0, sat * (1.30 if glass else 1.15) + 0.05)
 
     low, high = 0.02, 1.0

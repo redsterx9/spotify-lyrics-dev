@@ -2,6 +2,7 @@
 
 import re
 import subprocess
+import time
 
 import requests
 
@@ -144,6 +145,46 @@ def spotify_running():
 def last_state_error():
     """The reason state could not be read, for the doctor to report."""
     return _last_state_error
+
+
+def can_control_spotify():
+    """Whether macOS will let us ask Spotify anything.
+
+    Answered without a prompt where the system can answer it, and by trying
+    the cheapest possible script where it cannot. Something has to be able
+    to say yes or no outright: the app's whole failure mode when this is
+    refused is silence, and silence is what the tour has to replace.
+    """
+    if not spotify_running():
+        # Nothing to ask, so nothing to report. The tour says "not yet"
+        # rather than "refused", which is the honest reading.
+        return False
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", 'tell application "Spotify" to return name'],
+            capture_output=True, timeout=5,
+            encoding="utf-8", errors="replace",
+        )
+    except Exception:
+        return False
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def request_spotify_control():
+    """Provoke the system's own Automation prompt, once.
+
+    macOS raises it on the first Apple Event an app sends and never again;
+    after that the answer lives in System Settings. Either way the caller
+    re-reads `can_control_spotify()` and shows what it finds.
+    """
+    if not spotify_running():
+        try:
+            subprocess.run(["open", "-b", SPOTIFY_BUNDLE_ID],
+                           capture_output=True, timeout=10)
+        except Exception:
+            return False
+        time.sleep(1.5)
+    return can_control_spotify()
 
 
 def _state_failed(detail):

@@ -73,9 +73,23 @@ def _spotify():
 
 
 def _notifications():
+    """Check that Spotify's broadcast reaches us, and put playback back.
+
+    This nudges playback to make Spotify say something. Nudging it twice was
+    meant to leave things as they were, but nothing checked: if the second
+    call failed — a refused permission, Spotify busy — the diagnostic walked
+    off having paused somebody's music, which is a rude thing for a tool
+    called "doctor" to do. The state is read first and restored explicitly.
+    """
     print("\n[ Spotify 알림 구독 ]")
     from Foundation import (NSDistributedNotificationCenter, NSObject,
                             NSRunLoop, NSDate)
+    from . import sources
+
+    before = sources.get_spotify_state()
+    if before is None:
+        _line(MEH, "알림", "재생 중이 아니라 확인하지 못했습니다")
+        return
 
     got = []
 
@@ -88,16 +102,29 @@ def _notifications():
     ).addObserver_selector_name_object_(
         spy, "heard:", "com.spotify.client.PlaybackStateChanged", None
     )
-    subprocess.run(["osascript", "-e",
-                    'tell application "Spotify" to playpause'],
-                   capture_output=True)
-    NSRunLoop.currentRunLoop().runUntilDate_(
-        NSDate.dateWithTimeIntervalSinceNow_(2.0))
-    subprocess.run(["osascript", "-e",
-                    'tell application "Spotify" to playpause'],
-                   capture_output=True)
-    NSRunLoop.currentRunLoop().runUntilDate_(
-        NSDate.dateWithTimeIntervalSinceNow_(1.5))
+
+    def nudge():
+        subprocess.run(["osascript", "-e",
+                        'tell application "Spotify" to playpause'],
+                       capture_output=True)
+
+    try:
+        nudge()
+        NSRunLoop.currentRunLoop().runUntilDate_(
+            NSDate.dateWithTimeIntervalSinceNow_(2.0))
+    finally:
+        # Put it back the way it was, and say so if we could not.
+        for _ in range(3):
+            after = sources.get_spotify_state()
+            if after is not None and after["playing"] == before["playing"]:
+                break
+            nudge()
+            NSRunLoop.currentRunLoop().runUntilDate_(
+                NSDate.dateWithTimeIntervalSinceNow_(0.8))
+        else:
+            _line(MEH, "재생 상태",
+                  "원래대로 되돌리지 못했습니다 — 직접 재생해 주세요")
+
     if got:
         _line(OK, "알림", f"{len(got)}건 도착 — 곡 전환에 바로 반응합니다")
     else:
@@ -149,6 +176,8 @@ def _screen_recording(overlay):
     print("\n[ 화면 기록 권한 ]")
     from . import backdrop
 
+    _line(OK if backdrop.can_capture() else BAD, "권한",
+          "허용됨" if backdrop.can_capture() else "거부됨 — 시스템 설정에서 켜주세요")
     request = backdrop.request_for(overlay.window)
     if request is None:
         _line(MEH, "확인 불가", "창 위치를 못 읽었습니다")
@@ -184,6 +213,13 @@ def run():
 
     print("\n[ 설정 ]")
     _line(OK, "설정 파일", CONFIG_PATH)
+    from . import textproc, updates
+    _line(OK, "업데이트 채널", "설정됨" if updates.configured() else "없음")
+    trouble = textproc.last_error()
+    _line(OK if trouble is None else MEH, "온라인 번역기",
+          "정상" if trouble is None else
+          ("요청 한도 초과 — 잠시 뒤 자동 재시도" if trouble == "limit"
+           else "연결 실패"))
     for key in ("enabled", "corner", "margin_top", "margin_right",
                 "glass", "text_gradient", "adaptive_contrast",
                 "translate_enabled", "romanize_enabled"):

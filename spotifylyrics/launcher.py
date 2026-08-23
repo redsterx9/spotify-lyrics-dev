@@ -9,10 +9,40 @@ LABEL = "com.spotifylyrics.overlay"
 PLIST_PATH = os.path.expanduser(f"~/Library/LaunchAgents/{LABEL}.plist")
 
 
-def _entry_point():
-    """Absolute path to the script that starts the overlay."""
+def _bundle_path():
+    """The .app we are running from, or None if we are a plain script."""
+    here = os.path.abspath(__file__)
+    marker = ".app/Contents/"
+    index = here.find(marker)
+    return here[:index + 4] if index >= 0 else None
+
+
+def _program_arguments():
+    """What launchd should run, or None if we cannot name anything real.
+
+    Inside the bundle there is no run.py to point at — the sources live
+    several directories deeper, under Contents/Resources/lib — and the old
+    guess named a file that does not exist. launchd accepted the job
+    happily, the switch stayed on, and nothing ever started at login.
+    """
+    bundle = _bundle_path()
+    if bundle is not None:
+        try:
+            with open(os.path.join(bundle, "Contents", "Info.plist"), "rb") as fh:
+                name = plistlib.load(fh).get("CFBundleExecutable")
+        except (OSError, ValueError):
+            name = None
+        if name:
+            binary = os.path.join(bundle, "Contents", "MacOS", name)
+            if os.path.exists(binary):
+                return [binary]
+        return None
+
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(root, "run.py")
+    script = os.path.join(root, "run.py")
+    if not os.path.exists(script):
+        return None
+    return [sys.executable, script]
 
 
 def is_enabled():
@@ -34,9 +64,16 @@ def set_launch_at_login(enabled):
             return False
         return True
 
+    arguments = _program_arguments()
+    if arguments is None:
+        # Nothing real to point launchd at. Saying so is the whole fix:
+        # the caller turns the switch back off instead of leaving it on
+        # over a job that can never start.
+        return False
+
     plist = {
         "Label": LABEL,
-        "ProgramArguments": [sys.executable, _entry_point()],
+        "ProgramArguments": arguments,
         "RunAtLoad": True,
         "KeepAlive": False,
         "ProcessType": "Interactive",

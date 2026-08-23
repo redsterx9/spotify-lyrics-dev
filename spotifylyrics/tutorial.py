@@ -7,7 +7,6 @@ made by looking rather than by reading a description of them.
 import objc
 from AppKit import (
     NSApp,
-    NSBezierPath,
     NSBackingStoreBuffered,
     NSButton,
     NSButtonTypeRadio,
@@ -21,6 +20,8 @@ from AppKit import (
     NSPopUpButton,
     NSSlider,
     NSTextAlignmentCenter,
+    NSTextAlignmentLeft,
+    NSTextAlignmentRight,
     NSTextField,
     NSView,
     NSWindow,
@@ -35,9 +36,8 @@ from .i18n import t
 from .config import (
     COMMON_LANGUAGES,
     LANGUAGES,
-    LANGUAGE_NAMES,
     language_gloss,
-    ROMANIZABLE,
+    match_language as _match_language,
     config,
     native_name,
 )
@@ -47,13 +47,14 @@ from .settings_window import (
     MOTION_PRESETS,
     motion_name,
     PREVIEW_SAMPLE,
+    READING_SAMPLE,
     gradient_swatch,
     preview_text,
-    styled_sample,
+    reading_sample as _reading_sample,
 )
+from . import backdrop, sources
 from . import overlay as overlay_mod
-from .overlay import (GLASS_AVAILABLE, GLASS_CORNER, GLASS_CORNER_CURVE,
-                      GLASS_CORNER_MAX_SHARE, OVERLAY_LEVEL)
+from .overlay import GLASS_AVAILABLE, OVERLAY_LEVEL
 from . import textproc
 
 WIDTH = 620
@@ -70,9 +71,10 @@ SAMPLE_LINES = [
 ]
 
 PREVIEW_SIZE = 30
-STYLE_SAMPLE_SIZE = 18
-COMPARE_SAMPLE = "작사 · 刘思铭"
-READING_SAMPLE = "君の名前を呼ぶよ"
+# Wide enough that a drifting blob or a sweeping band is recognisable; a
+# 46pt chip shows every shape as the same smear of pink.
+TOUR_SWATCH_W = 116
+TOUR_SWATCH_H = 16
 
 # Lyric, pronunciation, translation — what the HUD shows during the tour.
 DEMO_LINES = [
@@ -87,16 +89,6 @@ STEP = 46
 ROW_SCALE = [0.72, 1.0, 0.72, 0.72]
 ROW_ALPHA = [0.42, 1.0, 0.55, 0.0]
 
-# One list covering "no gradient" and every gradient shape.
-COLOR_CHOICES = [
-    ("solid", "단색"),
-    ("linear", "선형"),
-    ("radial", "방사형"),
-    ("flow", "흐름 (계속 움직임)"),
-    ("random", "무작위 (곡마다 다르게)"),
-]
-
-
 class TutorialWindow(NSObject):
     def init(self):
         self = objc.super(TutorialWindow, self).init()
@@ -107,6 +99,8 @@ class TutorialWindow(NSObject):
         self.motion_rows = []
         self.motion_index = 0
         self.motion_timer = None
+        self.permission_timer = None
+        self.permission_rows = []
         self.color_phase = 0.0
         self.overlay = None
         self.set_demo = None
@@ -201,6 +195,13 @@ class TutorialWindow(NSObject):
                "Play something in Spotify and the words appear in a corner.\n"
                "Clicks pass straight through, so nothing gets in your way."),
              self._stage_intro),
+            ("lock.shield",
+             t("두 가지만 허락해 주세요", "Two things to allow"),
+             t("가사를 띄우려면 macOS 가 두 가지를 물어봅니다.\n"
+               "지금 켜두면 나중에 헤맬 일이 없습니다.",
+               "macOS asks for two permissions before any of this works.\n"
+               "Granting them now saves hunting for them later."),
+             self._stage_permissions),
             ("globe",
              t("그 밖에 아는 언어가 있나요?", "Any other languages you read?"),
              t("여기 체크한 언어에도 번역과 발음을 붙이지 않습니다.\n"
@@ -288,6 +289,107 @@ class TutorialWindow(NSObject):
         self._make_lyric_stack(view, view.frame().size.height - 40)
 
     @objc.python_method
+    def _stage_permissions(self, view):
+        """Ask for the two permissions here, where they can still be fixed.
+
+        The tour used to run nine pages without mentioning either of them.
+        Refusing the first one leaves the app with no lyrics at all and no
+        explanation; refusing the second leaves pale words on a white
+        desktop. Both are worth one page.
+        """
+        width = view.frame().size.width
+        top = view.frame().size.height - 30
+        self.permission_rows = []
+
+        for i, key in enumerate(("spotify", "screen")):
+            y = top - i * 96
+            title = _label(
+                NSMakeRect(0, y, width - 130, 22),
+                NSFont.boldSystemFontOfSize_(14), NSColor.labelColor(),
+                align=NSTextAlignmentLeft,
+            )
+            title.setStringValue_(
+                t("Spotify 제어", "Control of Spotify") if key == "spotify"
+                else t("화면 기록", "Screen recording")
+            )
+            view.addSubview_(title)
+
+            why = _label(
+                NSMakeRect(0, y - 40, width - 130, 38),
+                NSFont.systemFontOfSize_(11), NSColor.secondaryLabelColor(),
+                align=NSTextAlignmentLeft,
+            )
+            why.setStringValue_(
+                t("지금 재생 중인 곡과 재생 위치를 읽습니다.\n"
+                  "없으면 가사가 아예 뜨지 않습니다.",
+                  "Reads which song is playing and where it is.\n"
+                  "Without it no lyrics appear at all.")
+                if key == "spotify" else
+                t("가사 뒤 화면의 밝기를 재서 글자색을 정합니다.\n"
+                  "없으면 밝은 배경에서 글자가 안 보일 수 있습니다.",
+                  "Measures the brightness behind the words to colour them.\n"
+                  "Without it light desktops can swallow the type.")
+            )
+            view.addSubview_(why)
+
+            state = _label(
+                NSMakeRect(width - 128, y, 128, 22),
+                NSFont.systemFontOfSize_(12), NSColor.secondaryLabelColor(),
+                align=NSTextAlignmentRight,
+            )
+            view.addSubview_(state)
+
+            button = _button(
+                NSMakeRect(width - 128, y - 32, 128, 28),
+                t("허용하기", "Allow"), self, "grantPermission:",
+            )
+            button.setIdentifier_(key)
+            view.addSubview_(button)
+            self.permission_rows.append((key, state, button))
+
+        self.permission_note = _label(
+            NSMakeRect(0, top - 214, width, 34),
+            NSFont.systemFontOfSize_(11), NSColor.tertiaryLabelColor(),
+            align=NSTextAlignmentLeft,
+        )
+        view.addSubview_(self.permission_note)
+        self._sync_permissions()
+
+    @objc.python_method
+    def _sync_permissions(self):
+        granted = {
+            "spotify": sources.can_control_spotify(),
+            "screen": backdrop.can_capture(),
+        }
+        for key, state, button in getattr(self, "permission_rows", []):
+            ok = granted[key]
+            state.setStringValue_(
+                t("허용됨", "Allowed") if ok else t("아직", "Not yet")
+            )
+            state.setTextColor_(
+                NSColor.systemGreenColor() if ok
+                else NSColor.secondaryLabelColor()
+            )
+            button.setHidden_(bool(ok))
+        note = getattr(self, "permission_note", None)
+        if note is not None:
+            note.setStringValue_(
+                "" if all(granted.values()) else
+                t("허용 창이 안 뜬다면 시스템 설정 → 개인정보 보호 및 보안 "
+                  "에서 직접 켤 수 있습니다. 나중에 설정에서도 됩니다.",
+                  "If no prompt appears, switch them on in System Settings → "
+                  "Privacy & Security. Settings can take you there later too.")
+            )
+
+    def grantPermission_(self, sender):
+        """Raise the real prompt, then say what came of it."""
+        if sender.identifier() == "screen":
+            backdrop.request_capture()
+        else:
+            sources.request_spotify_control()
+        self._sync_permissions()
+
+    @objc.python_method
     def _stage_language(self, view):
         self.lang_boxes = {}
         known = set(config.get("skip_langs"))
@@ -325,26 +427,31 @@ class TutorialWindow(NSObject):
         top = view.frame().size.height - 24
 
         self.translate_box = _check(
-            NSMakeRect(0, top, width, 24), "번역 보여주기",
+            NSMakeRect(0, top, width, 24),
+            t("번역 보여주기", "Show a translation"),
             config.get("translate_enabled"), self, "toggleTranslate:",
         )
         view.addSubview_(self.translate_box)
 
         self.romanize_box = _check(
-            NSMakeRect(0, top - 32, width, 24), "읽는 법(발음) 보여주기",
+            NSMakeRect(0, top - 32, width, 24),
+            t("읽는 법(발음) 보여주기", "Show how it is pronounced"),
             config.get("romanize_enabled"), self, "toggleRomanize:",
         )
         view.addSubview_(self.romanize_box)
 
-        available = textproc.available_romanizers()
+        available = len(textproc.available_romanizers())
         note = _label(
-            NSMakeRect(0, top - 62, width, 20),
+            NSMakeRect(20, top - 62, width - 20, 20),
             NSFont.systemFontOfSize_(11), NSColor.tertiaryLabelColor(),
+            align=NSTextAlignmentLeft,
         )
-        note.setStringValue_(
-            f"발음 표기는 {len(available)}개 언어에서 됩니다 — "
-            "일본어·중국어·한국어는 정밀하게, 나머지는 대략적으로."
-        )
+        note.setStringValue_(t(
+            f"발음 표기는 {available}개 언어에서 됩니다 — "
+            "일본어·중국어·한국어는 정밀하게, 나머지는 대략적으로.",
+            f"Pronunciation works for {available} languages — carefully for "
+            "Japanese, Chinese and Korean, roughly for the rest.",
+        ))
         view.addSubview_(note)
 
         sample = _label(
@@ -393,7 +500,7 @@ class TutorialWindow(NSObject):
             NSMakeRect(0, top - 96, width, 20),
             NSFont.systemFontOfSize_(12), NSColor.secondaryLabelColor(),
         )
-        caption.setStringValue_("글자 크기")
+        caption.setStringValue_(t("글자 크기", "Type size"))
         view.addSubview_(caption)
 
         slider = NSSlider.alloc().initWithFrame_(
@@ -420,27 +527,34 @@ class TutorialWindow(NSObject):
         top = view.frame().size.height - 24
 
         self.glass_box = _check(
-            NSMakeRect(0, top, width, 24), "가사 뒤에 유리 배경 깔기  ·  추천",
+            NSMakeRect(0, top, width, 24),
+            t("가사 뒤에 유리 배경 깔기  ·  추천",
+              "Rest the words on glass  ·  recommended"),
             config.get("glass"), self, "toggleGlass:",
         )
         if not GLASS_AVAILABLE:
             self.glass_box.setEnabled_(False)
-            self.glass_box.setTitle_("가사 뒤에 유리 배경 깔기  ·  macOS 26 이상 필요")
+            self.glass_box.setTitle_(t(
+                "가사 뒤에 유리 배경 깔기  ·  macOS 26 이상 필요",
+                "Rest the words on glass  ·  needs macOS 26"))
         view.addSubview_(self.glass_box)
 
         note = _label(
-            NSMakeRect(0, top - 34, width, 34),
+            NSMakeRect(20, top - 34, width - 20, 34),
             NSFont.systemFontOfSize_(11), NSColor.tertiaryLabelColor(),
+            align=NSTextAlignmentLeft,
         )
-        note.setStringValue_(
+        note.setStringValue_(t(
             "아래 버튼으로 화면에 진짜 배경을 깔아두고, 위 체크를 켜고 끄면서\n"
-            "실제 오버레이가 어떻게 보이는지 직접 비교해 보세요."
-        )
+            "실제 오버레이가 어떻게 보이는지 직접 비교해 보세요.",
+            "Lay a real backdrop on the screen with the buttons below, then\n"
+            "switch the glass on and off and compare the actual overlay."))
         view.addSubview_(note)
 
         for i, (label, kind) in enumerate(
-            (("어두운 배경 깔기", "dark"), ("밝은 배경 깔기", "light"),
-             ("배경 치우기", "none"))
+            ((t("어두운 배경 깔기", "Dark backdrop"), "dark"),
+             (t("밝은 배경 깔기", "Light backdrop"), "light"),
+             (t("배경 치우기", "Clear it"), "none"))
         ):
             button = _button(
                 NSMakeRect(i * (width / 3), top - 84, width / 3 - 10, 30),
@@ -451,19 +565,22 @@ class TutorialWindow(NSObject):
 
 
         self.credits_box = _check(
-            NSMakeRect(0, top - 140, width, 24), "곡이 끝나면 크레딧 보여주기",
+            NSMakeRect(0, top - 140, width, 24),
+            t("곡이 끝나면 크레딧 보여주기", "Roll the credits after the song"),
             config.get("show_credits"), self, "toggleCredits:",
         )
         view.addSubview_(self.credits_box)
 
         note2 = _label(
-            NSMakeRect(0, top - 176, width, 32),
+            NSMakeRect(20, top - 176, width - 20, 32),
             NSFont.systemFontOfSize_(11), NSColor.tertiaryLabelColor(),
+            align=NSTextAlignmentLeft,
         )
-        note2.setStringValue_(
+        note2.setStringValue_(t(
             "마지막 가사가 지나간 뒤 작사·작곡·편곡이 흘러갑니다.\n"
-            "크레딧이 없는 곡은 곡 제목과 아티스트로 마무리합니다."
-        )
+            "크레딧이 없는 곡은 곡 제목과 아티스트로 마무리합니다.",
+            "Once the last line has gone by, the writing and production "
+            "credits roll.\nSongs without any close on the title and artist."))
         view.addSubview_(note2)
 
     @objc.python_method
@@ -491,9 +608,12 @@ class TutorialWindow(NSObject):
         gradient_on = config.get("text_gradient")
 
         self.color_buttons = []
-        for i, (code, name) in enumerate((("solid", "단색"), ("gradient", "그라데이션"))):
+        for i, (code, name) in enumerate(
+            (("solid", t("단색", "One colour")),
+             ("gradient", t("그라데이션", "Gradient")))
+        ):
             radio = NSButton.alloc().initWithFrame_(
-                NSMakeRect(70 + i * 150, top, 140, 24)
+                NSMakeRect(i * 180, top, 170, 24)
             )
             radio.setButtonType_(NSButtonTypeRadio)
             radio.setTitle_(name)
@@ -505,46 +625,48 @@ class TutorialWindow(NSObject):
             view.addSubview_(radio)
             self.color_buttons.append((code, radio))
 
-        swatch = NSImageView.alloc().initWithFrame_(NSMakeRect(0, top + 5, 46, 13))
-        swatch.setImage_(gradient_swatch("solid"))
-        view.addSubview_(swatch)
-
         hint = _label(
-            NSMakeRect(0, top - 34, width, 20),
+            NSMakeRect(0, top - 30, width, 20),
             NSFont.systemFontOfSize_(11), NSColor.tertiaryLabelColor(),
+            align=NSTextAlignmentLeft,
         )
-        hint.setStringValue_("여러 개를 고르면 곡마다 그중에서 하나씩 골라 씁니다")
+        hint.setStringValue_(t(
+            "여러 개를 고르면 곡마다 그중에서 하나씩 골라 씁니다",
+            "Tick several and each song picks one of them"))
         view.addSubview_(hint)
 
-        # The same line painted three ways, so the shapes can be compared
-        # on the thing they will actually be applied to.
+        # Two columns of shapes, each with a strip of the real thing beside
+        # its name. The strip is the description: at sample-text size the
+        # ten shapes came out as ten near-identical pink lines, so there was
+        # nothing here to choose between.
         pool = set(config.get("gradient_pool"))
         self.style_boxes = []
         self.style_samples = []
-        # Ten shapes in the room three used to have: two columns, and the
-        # sample under each name — the settings window keeps the long
-        # descriptions, here the moving colour is the description.
         col_w = width / 2
+        # Clear of the hint above it. These used to start at top - 44 while
+        # the hint sat at top - 34 and was 20 tall, so the first row of
+        # samples was drawn straight through the sentence.
+        first_row = top - 62
         for i, entry in enumerate(GRADIENT_STYLES[1:]):
             code, name = entry[0], t(entry[1], entry[2])
             col, row = i % 2, i // 2
             x = col * col_w
-            y = top - 44 - row * 44
+            y = first_row - row * 34
             box = _check(
-                NSMakeRect(x, y + 20, 120, 22), name.split(" — ")[0],
+                NSMakeRect(x, y, 118, 22), name.split(" — ")[0],
                 code in pool, self, "toggleStyle:",
             )
             view.addSubview_(box)
             self.style_boxes.append((code, box))
 
-            sample = _label(
-                NSMakeRect(x + 120, y, col_w - 126, 40),
-                NSFont.systemFontOfSize_(STYLE_SAMPLE_SIZE), NSColor.labelColor(),
+            sample = NSImageView.alloc().initWithFrame_(
+                NSMakeRect(x + 122, y + 3, TOUR_SWATCH_W, TOUR_SWATCH_H)
             )
+            sample.setImage_(gradient_swatch(
+                code, width=TOUR_SWATCH_W, height=TOUR_SWATCH_H))
             view.addSubview_(sample)
             self.style_samples.append((code, sample))
 
-        self.color_sample = None
         self._sync_color_sample()
 
     @objc.python_method
@@ -560,10 +682,11 @@ class TutorialWindow(NSObject):
             NSMakeRect(0, view.frame().size.height - 150, view.frame().size.width, 40),
             NSFont.systemFontOfSize_(12), NSColor.tertiaryLabelColor(),
         )
-        note.setStringValue_(
+        note.setStringValue_(t(
             "여기서 정한 것은 모두 설정에서 다시 바꿀 수 있습니다.\n"
-            "메뉴 막대 ♪ → 둘러보기 로 이 안내를 다시 볼 수도 있습니다."
-        )
+            "메뉴 막대 ♪ → 둘러보기 로 이 안내를 다시 볼 수도 있습니다.",
+            "Everything chosen here can be changed again in Settings.\n"
+            "Menu bar ♪ → Take the tour brings this back any time."))
         view.addSubview_(note)
 
     # --------------------------------------------------------------- render
@@ -595,6 +718,7 @@ class TutorialWindow(NSObject):
             sub.removeFromSuperview()
         stage(self.stage)
         self._set_motion_running(stage in (self._stage_motion, self._stage_intro))
+        self._set_permission_watch(stage == self._stage_permissions)
 
     # -------------------------------------------------------------- actions
 
@@ -615,6 +739,7 @@ class TutorialWindow(NSObject):
             config.set("tutorial_seen", True)
             self._set_motion_running(False)
             self._set_demo_running(False)
+            self._set_permission_watch(False)
             self.window.orderOut_(None)
             return
         self.page += 1
@@ -704,7 +829,7 @@ class TutorialWindow(NSObject):
     def flowColor_(self, timer):
         if self.page >= len(self.pages) or self.pages[self.page][3] != self._stage_color:
             return
-        if not config.get("text_gradient"):
+        if not (self.window.isVisible() and config.get("text_gradient")):
             return
         self.color_phase = (self.color_phase + 1 / 60.0) % 1.0
         self._sync_color_sample()
@@ -782,6 +907,7 @@ class TutorialWindow(NSObject):
     def windowWillClose_(self, notification):
         self._set_demo_running(False)
         self._set_motion_running(False)
+        self._set_permission_watch(False)
 
     def demoStep_(self, timer):
         """Push sample lyrics through the real overlay, on the real screen."""
@@ -848,6 +974,27 @@ class TutorialWindow(NSObject):
             self.set_demo(False)
 
     @objc.python_method
+    def _set_permission_watch(self, running):
+        """Re-read the two permissions while that page is up.
+
+        macOS grants them outside this app — in its own prompt, or in System
+        Settings — so nothing tells us when the answer changes. Looking
+        again once a second is what lets the page turn green by itself.
+        """
+        if running and self.permission_timer is None:
+            self.permission_timer = (
+                NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                    1.0, self, "pollPermissions:", None, True
+                )
+            )
+        elif not running and self.permission_timer is not None:
+            self.permission_timer.invalidate()
+            self.permission_timer = None
+
+    def pollPermissions_(self, timer):
+        self._sync_permissions()
+
+    @objc.python_method
     def _set_motion_running(self, running):
         if running and self.motion_timer is None:
             self.motion_timer = (
@@ -899,131 +1046,28 @@ class TutorialWindow(NSObject):
     @objc.python_method
     def _sync_color_sample(self):
         gradient_on = config.get("text_gradient")
-        for code, field in getattr(self, "style_samples", []):
-            field.setAttributedStringValue_(styled_sample(
-                PREVIEW_SAMPLE, STYLE_SAMPLE_SIZE,
-                style=code if gradient_on else "solid",
-                phase=self.color_phase,
+        for code, view in getattr(self, "style_samples", []):
+            view.setImage_(gradient_swatch(
+                code if gradient_on else "solid", self.color_phase,
+                width=TOUR_SWATCH_W, height=TOUR_SWATCH_H,
             ))
-            field.setAlphaValue_(1.0 if gradient_on else 0.45)
+            view.setAlphaValue_(1.0 if gradient_on else 0.4)
+        for _, box in getattr(self, "style_boxes", []):
+            box.setEnabled_(gradient_on)
 
 
-def _current_color_choice():
-    if not config.get("text_gradient"):
-        return "solid"
-    return config.get("gradient_style")
+def _label(frame, font, color, align=NSTextAlignmentCenter):
+    """A line of tour text.
 
-
-_reading_cache = {}
-
-
-def _reading_sample():
-    """The pronunciation and translation the app really produces."""
-    if not _reading_cache:
-        lang = textproc.line_language(READING_SAMPLE)
-        rom = textproc.romanize_lines([READING_SAMPLE], lang)
-        _reading_cache["rom"] = rom[0] if rom else ""
-        try:
-            _reading_cache["trans"] = textproc.translate_lines(
-                [READING_SAMPLE], config.get("target_lang")
-            )[0]
-        except Exception:
-            _reading_cache["trans"] = ""
-    return _reading_cache.get("rom", ""), _reading_cache.get("trans", "")
-
-
-class ComparisonTile(NSView):
-    """One swatch of the overlay on a chosen desktop, with or without glass.
-
-    The real glass view samples the desktop behind the window, so it cannot
-    be shown against a pretend backdrop; this paints the tint the pill adds
-    and the text colours the app would actually pick for that backdrop.
+    Centring is right for the samples, which stand on their own, and wrong
+    for the sentence under a checkbox: that one belongs to the control, and
+    floating it in the middle of the page cut the tie between them.
     """
-
-    @objc.python_method
-    def configure(self, dark, glass, text):
-        self._dark = dark
-        self._glass = glass
-        self._text = text
-        self.setNeedsDisplay_(True)
-
-    def drawRect_(self, rect):
-        bounds = self.bounds()
-        backdrop = (
-            NSColor.colorWithCalibratedWhite_alpha_(0.13, 1.0) if self._dark
-            else NSColor.colorWithCalibratedWhite_alpha_(0.97, 1.0)
-        )
-        NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-            bounds, 8, 8
-        ).addClip()
-        backdrop.setFill()
-        NSBezierPath.fillRect_(bounds)
-
-        attributed = styled_sample(
-            self._text, 15, config.get("gradient_style"),
-            dark=self._dark, glass=self._glass, centered=True,
-        )
-        size = attributed.size()
-        x = (bounds.size.width - size.width) / 2
-        y = (bounds.size.height - size.height) / 2
-
-        self._place_pill(
-            NSMakeRect(x - 14, y - 5, size.width + 28, size.height + 10)
-            if self._glass else None
-        )
-
-        attributed.drawInRect_(
-            NSMakeRect(0, y, bounds.size.width, size.height)
-        )
-
-    @objc.python_method
-    def _place_pill(self, rect):
-        """The tour's pill, drawn by the same system curve as the real one.
-
-        A bezier path rounds with an arc; the overlay's glass does not. The
-        tour is where someone first sees the shape, so it had better be the
-        shape.
-        """
-        view = getattr(self, "_pill_view", None)
-        if rect is None:
-            if view is not None:
-                view.setHidden_(True)
-            return
-        if view is None:
-            view = NSView.alloc().initWithFrame_(rect)
-            view.setWantsLayer_(True)
-            view.layer().setCornerCurve_(GLASS_CORNER_CURVE)
-            self.addSubview_positioned_relativeTo_(view, -1, None)
-            self._pill_view = view
-        view.setHidden_(False)
-        view.setFrame_(rect)
-        view.layer().setBackgroundColor_(
-            NSColor.colorWithCalibratedWhite_alpha_(
-                0.75 if self._dark else 0.35, 0.22
-            ).CGColor()
-        )
-        view.layer().setCornerRadius_(
-            min(GLASS_CORNER, rect.size.height * GLASS_CORNER_MAX_SHARE)
-        )
-
-
-def _match_language(typed):
-    """Accept the language's own name, ours, or the bare code."""
-    typed = (typed or "").strip()
-    if not typed:
-        return None
-    for code, name in LANGUAGES:
-        if typed in (name, code, native_name(code)) or typed.lower() == code:
-            return code
-    return None
-
-
-def _label(frame, font, color):
     field = NSTextField.labelWithString_("")
     field.setFrame_(frame)
     field.setFont_(font)
     field.setTextColor_(color)
-    field.setAlignment_(NSTextAlignmentCenter)
+    field.setAlignment_(align)
     field.cell().setWraps_(True)
     return field
 
