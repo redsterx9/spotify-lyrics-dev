@@ -1,8 +1,10 @@
 """Spotify playback state and time-synced lyric lookup."""
 
+import difflib
 import re
 import subprocess
 import time
+import unicodedata
 
 import requests
 
@@ -12,6 +14,25 @@ LRCLIB_BASE = "https://lrclib.net/api"
 NETEASE_BASE = "https://music.163.com/api"
 NETEASE_DURATION_TOLERANCE_MS = 5000
 NETEASE_MAX_TRIES = 4
+# Neither source is asked for a song; both are asked a question and hand
+# back a list. Ranking that list by length alone is how "Little Balcony"
+# came back with the words to "위잉위잉": a search for one 혁오 song returns
+# every 혁오 song, and whichever happened to run for about the same time
+# won. A song's title is the one thing both sources spell the way Spotify
+# does — NetEase translates the *artist* (검정치마 is filed as 黑裙子) but
+# leaves 째깍째깍, Antifreeze and 좋은 날 exactly as they are — so the title
+# is what a match has to be judged on. Below this, no lyrics at all: an
+# empty overlay is a smaller lie than the wrong song's words.
+TITLE_MIN = 0.62
+LRCLIB_DURATION_TOLERANCE = 10.0        # seconds, for search results only
+# A second pass, asked with the title alone. Spotify and NetEase do not
+# always agree on who made a record — a split single, a collaboration
+# album, a label reissue — and the artist-qualified search then finds
+# nothing at all. Searching the bare title finds it, so this pass exists;
+# it is held to an exact name and a tight length because without the
+# artist that is all there is to go on.
+TITLE_ONLY_MIN = 0.9
+TITLE_ONLY_TOLERANCE_MS = 3000
 
 # Credits roll after the song's last sung line.
 CREDIT_LEAD_IN = 4.0
@@ -276,6 +297,35 @@ def is_credit_line(text):
     return bool(CREDIT_RE.match(text))
 
 
+def _title_key(text):
+    """A title reduced to what two spellings of the same song agree on.
+
+    Bracketed tails go — "(Remix)", "[Live]", "(feat. …)" — along with a
+    trailing " - Remastered 2011" and every separator, so that the same
+    song written two ways lands on the same string.
+    """
+    text = unicodedata.normalize("NFKC", text or "").casefold()
+    text = re.sub(r"[\(\[（【].*?[\)\]）】]", " ", text)
+    text = re.sub(r"\s[-–—]\s.*$", " ", text)
+    text = re.sub(r"\bfeat\.?\b.*$", " ", text)
+    text = re.sub(r"\bwith\b.*$", " ", text)
+    return re.sub(r"[^0-9a-z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3]+", "", text)
+
+
+def title_score(wanted, found):
+    """0..1 — how likely these two names are the same song."""
+    a, b = _title_key(wanted), _title_key(found)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    # One inside the other covers "좋은 날" against "좋은 날 (Inst.)" and the
+    # handful of releases that append a subtitle we did not strip.
+    if a in b or b in a:
+        return 0.9
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
 def fetch_lyrics(artist, title, album, duration, show_credits=False,
                  credit_lang="ko"):
     """Return (lines, plain_only, credit_from, alternates).
@@ -352,6 +402,16 @@ def _post_process(lines, show_credits, duration, meta=None, credit_lang="ko",
     return (body,
             [(start + i * gap, text) for i, text in enumerate(credits)],
             alternates)
+
+
+def _accepted(songs, title, duration, floor, tolerance_ms):
+    """Whether any of these is plausibly the song we asked for."""
+    target_ms = duration * 1000
+    return any(
+        abs(song.get("duration", 0) - target_ms) <= tolerance_ms
+        and title_score(title, song.get("name", "")) >= floor
+        for song in songs
+    )
 
 
 def _restore_artist_name(lines, credited_as, artist):
@@ -534,7 +594,21 @@ def _fetch_lrclib(artist, title, album, duration):
             timeout=8,
         )
         if r.status_code == 200:
-            payloads.extend(r.json() or [])
+            # `/get` is matched by the server on artist, title, album and
+            # length, so its answer is trustworthy. `/search` is a list of
+            # everything that looked related, and taking the first entry
+            # with timings meant handing over some other song's lyrics.
+            found = []
+            for data in (r.json() or []):
+                score = title_score(title, data.get("trackName", ""))
+                if score < TITLE_MIN:
+                    continue
+                length = data.get("duration") or 0
+                if duration and abs(length - duration) > LRCLIB_DURATION_TOLERANCE:
+                    continue
+                found.append((-score, abs(length - duration), data))
+            payloads.extend(data for _, _, data in sorted(found,
+                                                          key=lambda x: x[:2]))
     except Exception:
         pass
 
@@ -550,36 +624,59 @@ def _fetch_lrclib(artist, title, album, duration):
     return [], plain_only
 
 
+def _netease_search(query):
+    try:
+        r = requests.get(
+            f"{NETEASE_BASE}/search/get",
+            params={"s": query, "type": 1, "limit": 10},
+            headers=NETEASE_HEADERS,
+            timeout=8,
+        )
+        if r.status_code != 200:
+            return []
+        return (r.json().get("result") or {}).get("songs") or []
+    except Exception:
+        return []
+
+
 def fetch_netease(artist, title, duration, with_translation=False):
     """lrclib is thin on non-Western catalogues; NetEase fills many gaps.
 
     With `with_translation`, returns (lines, translated) — the second being
     NetEase's own translation track, empty when the song has none.
     """
-    try:
-        r = requests.get(
-            f"{NETEASE_BASE}/search/get",
-            params={"s": f"{title} {artist}", "type": 1, "limit": 10},
-            headers=NETEASE_HEADERS,
-            timeout=8,
-        )
-        if r.status_code != 200:
-            return ([], []) if with_translation else []
-        songs = (r.json().get("result") or {}).get("songs") or []
-    except Exception:
-        return ([], []) if with_translation else []
+    songs = _netease_search(f"{title} {artist}")
+    strict = False
+    if not _accepted(songs, title, duration, TITLE_MIN,
+                     NETEASE_DURATION_TOLERANCE_MS):
+        # Nobody there answers to this name. Ask for the title on its own,
+        # and then insist on it.
+        alone = _netease_search(title)
+        if _accepted(alone, title, duration, TITLE_ONLY_MIN,
+                     TITLE_ONLY_TOLERANCE_MS):
+            songs, strict = alone, True
+    if strict:
+        floor, tolerance = TITLE_ONLY_MIN, TITLE_ONLY_TOLERANCE_MS
+    else:
+        floor, tolerance = TITLE_MIN, NETEASE_DURATION_TOLERANCE_MS
 
     target_ms = duration * 1000
-    candidates = sorted(
-        (
-            (abs(song.get("duration", 0) - target_ms), song.get("id"),
-             tuple(a.get("name", "") for a in (song.get("artists") or [])))
-            for song in songs
-            if abs(song.get("duration", 0) - target_ms)
-            <= NETEASE_DURATION_TOLERANCE_MS
-        ),
-        key=lambda item: item[0],
-    )
+    # Ranked by how well the name matches first, and only then by length.
+    # Length alone let a search for one song answer with another of the
+    # same duration by the same artist, which is a worse failure than
+    # finding nothing: the words are confidently wrong and in time.
+    scored = []
+    for song in songs:
+        delta = abs(song.get("duration", 0) - target_ms)
+        if delta > tolerance:
+            continue
+        score = title_score(title, song.get("name", ""))
+        if score < floor:
+            continue
+        scored.append((-score, delta, song.get("id"),
+                       tuple(a.get("name", "") for a in (song.get("artists") or []))))
+    candidates = [(delta, song_id, credited)
+                  for _, delta, song_id, credited in sorted(scored)]
 
     # The closest duration is often a remaster with no lyrics attached, so
     # keep walking outward until a release actually has some.

@@ -1265,15 +1265,24 @@ def _alpha(slot, dark_background):
 class _PatternField(NSTextField):
     """A label whose pattern colour lines up with the label itself.
 
-    Pattern colours tile from the *window* origin, not the view's, so a
-    gradient image sized to this field lands shifted by wherever the field
-    happens to sit — the centred styles (방사형·맥박·떠다님) had their
-    middles wandering off by each row's position. Anchoring the pattern
-    phase to the field's own origin puts every centre where it was drawn.
+    A pattern colour tiles from the origin of whatever context is being
+    drawn into, and the gradient image is sized to exactly this field — so
+    the phase has to put the image's corner on the field's corner, or the
+    ramp wraps somewhere inside the words.
+
+    Which origin that is depends on the view. An ordinary view draws into
+    the window's context, so the field's position in the window is the
+    answer; a layer-backed one draws into its own layer, where the answer
+    is simply zero. These fields are layer-backed, and they were being
+    handed the window coordinate: every pattern started SIDE_PAD too far
+    right, so the first 20pt of every line came out in the colour from the
+    *end* of the ramp and the gradient restarted mid-glyph. At 29pt type
+    that lands inside the first character, which is exactly where it showed.
     """
 
     def drawRect_(self, rect):
-        origin = self.convertPoint_toView_(NSMakePoint(0, 0), None)
+        origin = (NSMakePoint(0.0, 0.0) if self.layer() is not None
+                  else self.convertPoint_toView_(NSMakePoint(0, 0), None))
         NSGraphicsContext.currentContext().setPatternPhase_(origin)
         objc.super(_PatternField, self).drawRect_(rect)
 

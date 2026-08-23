@@ -13,6 +13,17 @@ from .config import CONFIG_DIR, NATIVE_NAMES
 
 TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
 
+# Google publishes no free translation API. This is the endpoint its own
+# surfaces call, and the `client` value says which surface is asking — each
+# one carrying its own rate limit. `gtx` is the value every tutorial on the
+# internet names, which is presumably why it is the first to be throttled:
+# on this machine it answered 429 to everything while the other two returned
+# the same translation without complaint. Trying them in turn is the
+# difference between a working translation and a blank line under every
+# lyric. Language detection was checked on all three (Spanish and French
+# are reported correctly, which is the only case the detector asks about).
+TRANSLATE_CLIENTS = ("gtx", "dict-chrome-ex", "at")
+
 # Google publishes no free translation API; `translate_a/single` is the
 # endpoint its own web page calls, and it throttles per address. A song is
 # several requests, so a listening afternoon reaches the limit and every
@@ -30,6 +41,7 @@ COOLDOWN_MAX = 900.0
 # Why translation last came back empty, for the settings window to show.
 ERROR_NONE, ERROR_LIMIT, ERROR_OFFLINE = None, "limit", "offline"
 _error = ERROR_NONE
+_client = 0                # which of TRANSLATE_CLIENTS answered last
 _cooldown_until = 0.0
 _cooldown_span = 0.0
 _cache = None
@@ -358,51 +370,61 @@ def _chunk_lines(texts, limit=1200):
 
 
 def _translate_chunk(text, target_lang):
-    global _error, _cooldown_until, _cooldown_span
+    """Ask each client in turn; the cooldown starts only if all refuse."""
+    global _error, _client, _cooldown_until, _cooldown_span
 
     if time.monotonic() < _cooldown_until:
-        # Still shut. Asking again only pushes the limit out further.
+        # Every door was shut last time. Knocking again only pushes the
+        # limit further out.
         return None, None
 
-    params = {
-        "client": "gtx",
-        "sl": "auto",
-        "tl": target_lang,
-        "dt": "t",
-        "q": text,
-    }
-    try:
-        r = requests.get(
-            TRANSLATE_URL,
-            params=params,
-            timeout=10,
-            headers={"User-Agent": "Mozilla/5.0"},
-        )
-        if r.status_code == 429:
-            _cooldown_span = min(
-                COOLDOWN_MAX, max(COOLDOWN_START, _cooldown_span * 2)
+    refused = False
+    for step in range(len(TRANSLATE_CLIENTS)):
+        client = TRANSLATE_CLIENTS[(_client + step) % len(TRANSLATE_CLIENTS)]
+        try:
+            r = requests.get(
+                TRANSLATE_URL,
+                params={"client": client, "sl": "auto", "tl": target_lang,
+                        "dt": "t", "q": text},
+                timeout=10,
+                headers={"User-Agent": "Mozilla/5.0"},
             )
-            _cooldown_until = time.monotonic() + _cooldown_span
-            _error = ERROR_LIMIT
+        except Exception:
+            _error = ERROR_OFFLINE
             return None, None
+
+        if r.status_code == 429:
+            refused = True
+            continue                    # this one is throttled; try the next
         if r.status_code != 200:
             _error = ERROR_OFFLINE
             return None, None
-        data = r.json()
-    except Exception:
-        _error = ERROR_OFFLINE
-        return None, None
+        try:
+            data = r.json()
+        except ValueError:
+            _error = ERROR_OFFLINE
+            return None, None
 
-    # A good answer ends the cooldown and clears the complaint.
-    _cooldown_span = 0.0
-    _cooldown_until = 0.0
-    _error = ERROR_NONE
+        # This one answered. Start from it next time rather than walking
+        # past a throttled client on every single chunk.
+        _client = TRANSLATE_CLIENTS.index(client)
+        _cooldown_span = 0.0
+        _cooldown_until = 0.0
+        _error = ERROR_NONE
 
-    lang = data[2] if len(data) > 2 else None
-    if not data or not data[0]:
-        return lang, None
-    joined = "".join(seg[0] for seg in data[0] if seg and seg[0])
-    return lang, joined.split("\n")
+        lang = data[2] if len(data) > 2 else None
+        if not data or not data[0]:
+            return lang, None
+        joined = "".join(seg[0] for seg in data[0] if seg and seg[0])
+        return lang, joined.split("\n")
+
+    if refused:
+        _cooldown_span = min(
+            COOLDOWN_MAX, max(COOLDOWN_START, _cooldown_span * 2)
+        )
+        _cooldown_until = time.monotonic() + _cooldown_span
+        _error = ERROR_LIMIT
+    return None, None
 
 
 def romanize_lines(texts, lang):

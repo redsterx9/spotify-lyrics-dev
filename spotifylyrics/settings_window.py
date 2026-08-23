@@ -25,6 +25,7 @@ from AppKit import (
     NSFontAttributeName,
     NSFontManager,
     NSForegroundColorAttributeName,
+    NSGraphicsContext,
     NSImage,
     NSMakePoint,
     NSMakeRect,
@@ -1823,6 +1824,13 @@ class _DemoRow(NSView):
         if not lines:
             self._place_pill(None)
             return
+
+        # Same reason the overlay's labels do it: a pattern colour tiles
+        # from the drawing context's origin, and without pinning it the
+        # sample's ramp starts wherever this row happens to sit in the
+        # window — so the preview showed a gradient the overlay never draws.
+        self.setWantsLayer_(True)
+        NSGraphicsContext.currentContext().setPatternPhase_(NSMakePoint(0, 0))
 
         bounds = self.bounds()
         room = self.text_room()
