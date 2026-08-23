@@ -36,7 +36,6 @@ from . import backdrop, sources, textproc
 # and in case a notification is ever missed.
 POLL_INTERVAL = 5.0
 FRAME_INTERVAL = 0.1
-SPOTIFY_NOTIFICATION = "com.spotify.client.PlaybackStateChanged"
 UPDATE_INTERVAL = 60 * 60 * 24          # once a day is plenty
 # Lines scroll; a line that slides onto a bright patch should not read the
 # old brightness for over a second. Cheap enough now to look more often.
@@ -78,6 +77,7 @@ class AppController(NSObject):
         self.next_status = 0.0
         self.artwork_tries = 0
         self.trouble = None
+        self.poke = threading.Event()
         self.play_pos = None
         self.last_frame = None
         self.pending_tutorial = False
@@ -100,9 +100,15 @@ class AppController(NSObject):
         # so it never composites; the first tick is the earliest safe moment.
         self.pending_tutorial = not config.get("tutorial_seen")
 
-        NSDistributedNotificationCenter.defaultCenter(
-        ).addObserver_selector_name_object_(
-            self, "spotifyChanged:", SPOTIFY_NOTIFICATION, None
+        centre = NSDistributedNotificationCenter.defaultCenter()
+        centre.addObserver_selector_name_object_(
+            self, "spotifyChanged:", sources.SPOTIFY_NOTIFICATION, None
+        )
+        # The Music app's broadcast leaves the playback position out, so it
+        # cannot be believed the way Spotify's can. It is a knock on the
+        # door: go and ask, now, instead of at the next five-second turn.
+        centre.addObserver_selector_name_object_(
+            self, "musicChanged:", sources.MUSIC_NOTIFICATION, None
         )
         threading.Thread(target=self._poll_loop, daemon=True).start()
         NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
@@ -175,9 +181,16 @@ class AppController(NSObject):
             "See ~/Library/Logs/SpotifyLyrics.log for details."))
         alert.runModal()
 
+    @safety.guard("음악 앱 알림")
+    def musicChanged_(self, note):
+        """Music changed something. Go and ask what."""
+        self.poke.set()
+
     @safety.guard("Spotify 알림")
     def spotifyChanged_(self, note):
         """Spotify just told us what it is doing. Believe it immediately."""
+        if sources.active_player() == "music":
+            return
         state = sources.state_from_notification(note.userInfo() or {})
         if state is None:
             return
@@ -204,7 +217,7 @@ class AppController(NSObject):
         nothing noticed a new song — the overlay just kept showing the last
         one. Guarded, a bad turn costs one poll.
         """
-        state = sources.get_spotify_state()
+        state = sources.get_player_state()
         if state is not None:
             self.snapshot = (state, time.monotonic())
             self.artwork_stale = False
@@ -219,7 +232,9 @@ class AppController(NSObject):
         hurry = self.artwork_stale and self.artwork_tries < ARTWORK_RETRIES
         if hurry:
             self.artwork_tries += 1
-        time.sleep(0.4 if hurry else POLL_INTERVAL)
+        # Interruptible, so a Music notification does not wait out the turn.
+        self.poke.wait(0.4 if hurry else POLL_INTERVAL)
+        self.poke.clear()
 
     @objc.python_method
     def _build_status_item(self):
@@ -345,14 +360,17 @@ class AppController(NSObject):
         all, so it comes first. A missing screen-recording permission only
         costs the colour adapting to the desktop, so it waits its turn.
         """
-        if sources.spotify_running() and sources.last_state_error() is not None:
+        if sources.player_running() and sources.last_state_error() is not None:
+            app = ("음악" if sources.active_player() == "music" else "Spotify")
+            app_en = ("Music" if sources.active_player() == "music"
+                      else "Spotify")
             return {
-                "line": i18n.t("Spotify 제어 권한이 필요합니다",
-                               "Spotify has not allowed control"),
+                "line": i18n.t(f"{app} 제어 권한이 필요합니다",
+                               f"{app_en} has not allowed control"),
                 "detail": i18n.t("메뉴 막대 ♪ 에서 열 수 있습니다",
                                  "Open it from the ♪ in the menu bar"),
-                "menu": i18n.t("⚠︎ Spotify 제어 권한 열기…",
-                               "⚠︎ Allow control of Spotify…"),
+                "menu": i18n.t(f"⚠︎ {app} 제어 권한 열기…",
+                               f"⚠︎ Allow control of {app_en}…"),
                 "url": AUTOMATION_URL,
             }
         if config.get("adaptive_contrast") and not backdrop.can_capture():
@@ -433,6 +451,9 @@ class AppController(NSObject):
             self._sync_status(force=True)
         if key in (None, "show_dock_icon"):
             self._apply_activation_policy()
+        if key in (None, "player"):
+            self.snapshot = None
+            self.poke.set()
         if key in (None, "translate_enabled", "romanize_enabled",
                    "target_lang", "skip_langs", "show_credits"):
             # These change what we need to have fetched, so start over.
@@ -491,6 +512,8 @@ class AppController(NSObject):
         key = (state["artist"], state["name"])
         if key != self.current_key:
             self.current_key = key
+            # The settings window names the song whose timing it is moving.
+            sources.set_now_playing(key)
             self.entry = None
             self.play_pos = None
             if key not in self.cache:
@@ -518,6 +541,42 @@ class AppController(NSObject):
         self.overlay.set_tempo(self.entry.get("bpm") if self.entry else None)
         self._update_backdrop(state)
         self._render(state)
+        self.overlay.show()
+
+    @objc.python_method
+    def _render_card(self, state, entry):
+        """What to show when a song has no lyrics.
+
+        This used to be the track name and artist joined by an em dash and
+        set at the full lyric size — the biggest thing the overlay can
+        draw, saying the least. Somebody reasonably read it as the credits
+        having gone wrong.
+
+        It is a small card instead: the title in the album's colours, the
+        artist and the reason under it in the flat credit tone. Same shapes
+        the credit roll uses at the end of every song, so the overlay is
+        recognisably still itself while it has nothing to sing.
+        """
+        if self.current_key in self.in_flight or entry is None:
+            note = i18n.t("가사를 찾는 중...", "Looking for lyrics…")
+        elif entry["plain_only"]:
+            note = i18n.t("싱크 가사 없음", "No time-synced lyrics")
+        else:
+            note = i18n.t("가사 없음", "No lyrics found")
+
+        title = f'♪ {state["name"]}'
+        artist = state["artist"]
+        album = state.get("album") or ""
+        under = f"{artist} · {album}" if album and album != state["name"] else artist
+
+        # Still the whole content, so still what the window is cut to.
+        self.overlay.set_sub_kinds([])
+        self.overlay.set_track_lines([title, under, note])
+        rows = [{} for _ in range(SLOT_COUNT)]
+        rows[SLOT_CURRENT] = {"lyric": title, "muted": True}
+        rows[SLOT_CURRENT + 1] = {"lyric": under, "credit": True}
+        rows[SLOT_CURRENT - 1] = {"lyric": note, "credit": True}
+        self.overlay.render(("__nolyrics__", title, note), rows)
         self.overlay.show()
 
     @objc.python_method
@@ -691,27 +750,13 @@ class AppController(NSObject):
         self.overlay.set_sub_kinds(kinds)
 
         if not lines:
-            if self.current_key in self.in_flight or entry is None:
-                note = i18n.t("가사를 찾는 중...", "Looking for lyrics…")
-            elif entry["plain_only"]:
-                note = i18n.t("싱크 가사 없음", "No time-synced lyrics")
-            else:
-                note = i18n.t("가사 없음", "No lyrics found")
-            title = f'{state["name"]} — {state["artist"]}'
-            # These two lines are the whole content right now, so they are
-            # what the window has to fit. Without this it kept whatever width
-            # the lyrics had asked for — the minimum, on a fresh start — and
-            # a long track name was simply cut off under a full-width pill.
-            self.overlay.set_track_lines([title, note])
-            rows = [{} for _ in range(SLOT_COUNT)]
-            rows[SLOT_CURRENT] = {"lyric": title}
-            rows[SLOT_CURRENT + 1] = {"lyric": note}
-            self.overlay.render(("__nolyrics__", note), rows)
+            self._render_card(state, entry)
             return
 
-        # Every LRC upload carries its own lead or lag; this is the dial that
-        # lets a listener line it up with what they are hearing.
-        pos = state["position"] + float(config.get("sync_offset"))
+        # Every LRC upload carries its own lead or lag, so the dial that
+        # lines it up belongs to the song and not to the listener. One
+        # answer for everything meant fixing one track broke the next.
+        pos = state["position"] + config.sync_offset_for(self.current_key)
         idx = -1
         for i, (t, _) in enumerate(lines):
             if t <= pos:

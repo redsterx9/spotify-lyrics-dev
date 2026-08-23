@@ -153,6 +153,22 @@ TOP_PAD = 10
 
 TEXT_SHADOW_BLUR = 6.0
 
+# On a white desktop a clear pane is barely a pane, and the words are then
+# asked to go dark to survive the brightness behind them — which is where
+# the album's colours die. A peach-and-lavender palette held under a 0.30
+# luminance ceiling is two muddy greys.
+#
+# Tinting the glass does not rescue it. Liquid Glass treats a tint as a
+# hue, not as an opacity, and a black tint at full strength over white
+# still comes back light. So on a light desktop the row stops being glass
+# and becomes a plate: one flat dark rounded rectangle, drawn by us, at a
+# darkness we choose. The words then have a night of their own to sit on
+# and can keep the full brightness and saturation they have on a dark
+# desktop. It reads as a deliberate second material rather than as glass
+# that has failed.
+PLATE_ALPHA = 0.80
+PLATE_WHITE = 0.05
+
 # Padding between the text and the edge of the glass panel.
 GLASS_PAD_X = 14
 GLASS_PAD_Y = 5
@@ -357,6 +373,15 @@ class Overlay(NSObject):
             # with it. One shared panel had to span the longest line and
             # resized on every change, which drew the eye more than the words.
             if config.get("glass") and GLASS_AVAILABLE:
+                # The plate goes in first so the glass sits over it; only
+                # ever one of the two is visible at a time.
+                plate = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 10, 10))
+                plate.setWantsLayer_(True)
+                plate.layer().setCornerCurve_(GLASS_CORNER_CURVE)
+                plate.setHidden_(True)
+                slot.addSubview_(plate)
+                entry["plate"] = plate
+
                 pill = NSGlassEffectView.alloc().initWithFrame_(NSMakeRect(0, 0, 10, 10))
                 pill.setStyle_(
                     NSGlassEffectViewStyleClear
@@ -408,14 +433,21 @@ class Overlay(NSObject):
         `NSScreen.mainScreen()` is the screen holding the key window, not
         the main display — so on a second monitor the answer changed with
         whatever the listener happened to be typing in, and the lyrics moved
-        across to meet it. The overlay stays on the screen that owns the
-        menu bar, which is the one the listener calls "the main one", and
-        falls back to whichever screen it is already on.
+        across to meet it. The default is the screen that owns the menu bar,
+        which is the one most people mean by "the main one"; a name in the
+        settings pins it to that display instead.
         """
         screens = NSScreen.screens()
-        if screens:
-            return screens[0]
-        return self.window.screen() if getattr(self, "window", None) else None
+        if not screens:
+            return self.window.screen() if getattr(self, "window", None) else None
+        wanted = config.get("screen")
+        if wanted:
+            for screen in screens:
+                if str(screen.localizedName()) == wanted:
+                    return screen
+            # Unplugged since it was chosen. The menu bar's screen is
+            # always there.
+        return screens[0]
 
     @objc.python_method
     def _window_rect(self, window_h, width=None):
@@ -436,6 +468,20 @@ class Overlay(NSObject):
         else:
             y = screen.origin.y + screen.size.height - window_h - edge_gap
         return NSMakeRect(x, y, width, window_h)
+
+    @objc.python_method
+    def _glassed(self):
+        return bool(config.get("glass") and GLASS_AVAILABLE)
+
+    @objc.python_method
+    def _row_dark(self, slot):
+        """Whether this row's text should be coloured for a dark ground.
+
+        With a tinted pane beneath it the answer is yes even on a white
+        desktop: the pane is what the words sit on, not the desktop.
+        """
+        dark = self.dark_flags[slot] if slot < len(self.dark_flags) else True
+        return True if dark else self._glassed()
 
     @objc.python_method
     def _kinds_for(self, slot):
@@ -574,7 +620,8 @@ class Overlay(NSObject):
         heights, boxes = [], []
         for i, slot in enumerate(self.slots):
             row = self.rows[i] if i < len(self.rows) else {}
-            cap = CREDIT_MEASURE_CAP if row.get("credit") else None
+            cap = (CREDIT_MEASURE_CAP
+                   if (row.get("credit") or row.get("muted")) else None)
             if cap is None and self._extend_overflows():
                 cap = CREDIT_MEASURE_CAP     # "more than one line", i.e. wrap
             sizes = []
@@ -817,7 +864,8 @@ class Overlay(NSObject):
                 continue
 
             row = self.rows[i] if i < len(self.rows) else {}
-            cap = CREDIT_MEASURE_CAP if row.get("credit") else None
+            cap = (CREDIT_MEASURE_CAP
+                   if (row.get("credit") or row.get("muted")) else None)
             if cap is None and self._extend_overflows():
                 cap = CREDIT_MEASURE_CAP
             widest = 0.0
@@ -834,11 +882,20 @@ class Overlay(NSObject):
                 top = high if top is None else max(top, high)
                 bottom = low if bottom is None else min(bottom, low)
 
+            plate = slot.get("plate")
             if widest <= 0 or SLOT_ALPHA[i] <= 0.0:
                 pill.setHidden_(True)
+                if plate is not None:
+                    plate.setHidden_(True)
                 continue
 
-            pill.setHidden_(False)
+            # Judged per row: the desktop behind one line can be white while
+            # the line under it lies over something dark.
+            over_light = not (self.dark_flags[i]
+                              if i < len(self.dark_flags) else True)
+            pill.setHidden_(over_light)
+            if plate is not None:
+                plate.setHidden_(not over_light)
             width = widest + 2 * GLASS_PAD_X
             height = (top - bottom) + 2 * GLASS_PAD_Y
             # The words stop FIELD_INSET short of the field's edge, so the
@@ -849,10 +906,20 @@ class Overlay(NSObject):
                 if _aligns_right()
                 else SIDE_PAD + FIELD_INSET - GLASS_PAD_X
             )
-            pill.setFrame_(
-                NSMakeRect(x, bottom - GLASS_PAD_Y + GLASS_OPTICAL_LIFT,
-                           width, height)
-            )
+            box = NSMakeRect(x, bottom - GLASS_PAD_Y + GLASS_OPTICAL_LIFT,
+                             width, height)
+            pill.setFrame_(box)
+            if plate is not None:
+                plate.setFrame_(box)
+                plate.layer().setCornerRadius_(
+                    min(GLASS_CORNER, height * GLASS_CORNER_MAX_SHARE)
+                )
+                plate.layer().setBackgroundColor_(
+                    NSColor.colorWithCalibratedWhite_alpha_(
+                        PLATE_WHITE,
+                        max(PLATE_ALPHA, float(config.get("glass_tint_alpha")))
+                    ).CGColor()
+                )
             # One corner for every pill — see GLASS_CORNER — pulled in only
             # on rows too short to show it. This has to be set on every pass:
             # left alone, the glass keeps its own default of 8, which is the
@@ -878,12 +945,13 @@ class Overlay(NSObject):
             if i != SLOT_CURRENT and self._frame_no % QUIET_ROW_EVERY:
                 continue
             row = self.rows[i] if i < len(self.rows) else {}
-            dark = self.dark_flags[i] if i < len(self.dark_flags) else True
+            dark = self._row_dark(i)
             scale = SLOT_SCALE[i]
             credit = bool(row.get("credit"))
+            muted = bool(row.get("muted"))
             slot["lyric"].setAttributedStringValue_(
                 self._styled(row.get("lyric", ""), slot["lyric"], dark, scale,
-                             main=True, credit=credit)
+                             main=True, credit=credit, muted=muted)
             )
             for kind in self._kinds_for(i):
                 slot[kind].setAttributedStringValue_(
@@ -899,10 +967,12 @@ class Overlay(NSObject):
             if visible_only and SLOT_ALPHA[i] <= 0.0:
                 continue
             row = self.rows[i] if i < len(self.rows) else {}
-            dark = self.dark_flags[i] if i < len(self.dark_flags) else True
+            dark = self._row_dark(i)
             scale = SLOT_SCALE[i]
             credit = bool(row.get("credit"))
-            _set_wrapping(slot["lyric"], credit, self._extend_overflows())
+            muted = bool(row.get("muted"))
+            _set_wrapping(slot["lyric"], credit or muted,
+                          self._extend_overflows())
             # The sub-lines were never given their settings at all. They kept
             # whatever the field was built with, and fields are reused as
             # lines scroll through the slots — so a pronunciation could be
@@ -911,7 +981,7 @@ class Overlay(NSObject):
                 _set_wrapping(slot[kind], credit, self._extend_overflows())
             slot["lyric"].setAttributedStringValue_(
                 self._styled(row.get("lyric", ""), slot["lyric"], dark, scale,
-                             main=True, credit=credit)
+                             main=True, credit=credit, muted=muted)
             )
             for kind in self._kinds_for(i):
                 slot[kind].setAttributedStringValue_(
@@ -922,16 +992,24 @@ class Overlay(NSObject):
         self._layout()
 
     @objc.python_method
-    def _styled(self, text, field, dark_bg, scale, main, credit=False):
+    def _styled(self, text, field, dark_bg, scale, main, credit=False,
+                muted=False):
+        """`muted` is credit-sized but still painted from the album.
+
+        The stand-in shown when a song has no lyrics is not a lyric and
+        should not be set like one — but it is the only thing on screen, so
+        it keeps the colour.
+        """
         base = config.get("font_size") if main else config.get("sub_font_size")
-        if credit:
+        if credit or muted:
             base = config.get("sub_font_size")
         size = max(round(base * scale), 8)
         # A sub-line never takes the bold weight, even when the lyrics do.
         # Weight is the cheapest hierarchy there is and it survives any
         # backdrop; matching the lyric's weight threw it away and left the
         # pronunciation shouting as loudly as the words being sung.
-        font = _font(size, config.get("font_bold") and main and not credit)
+        font = _font(size, config.get("font_bold") and (main or muted)
+                     and not credit)
 
         paragraph = NSMutableParagraphStyle.alloc().init()
         paragraph.setAlignment_(
@@ -946,7 +1024,7 @@ class Overlay(NSObject):
             glass=bool(config.get("glass") and GLASS_AVAILABLE),
         )
 
-        if config.get("text_gradient") and main and not credit:
+        if config.get("text_gradient") and (main or muted) and not credit:
             bounds = field.frame().size
             shape = self._gradient_shape()
             color = palette.gradient_color(

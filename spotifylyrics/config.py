@@ -18,6 +18,11 @@ DEFAULTS = {
     "auto_update": True,
     "update_skipped": "",     # a version the user chose not to take
     "corner": "top-right",  # top-left | top-right | bottom-left | bottom-right
+    # Which display. "" follows the menu bar, which is the one most people
+    # mean by "the main screen"; otherwise a display's own name.
+    "screen": "",
+    # Which app to read playback from: auto | spotify | music
+    "player": "auto",
     "margin_top": 2,
     "margin_right": 4,
     "animate": True,
@@ -52,6 +57,12 @@ DEFAULTS = {
     # Lyrics handling
     "show_credits": True,
     "sync_offset": 0.0,      # seconds; + shows lines sooner
+    # Every lyric file carries its own lead or lag, so the right answer is
+    # per song and not per person — the old comment said as much while the
+    # setting stayed global, and a listener who lined one track up threw
+    # the next one out. Keyed by artist and title; `sync_offset` above is
+    # what a song without an entry gets.
+    "sync_offsets": {},
     "lyric_overflow": "wrap",  # truncate | extend | wrap
     "lyric_max_lines": 2,      # how deep "wrap" goes
     # Translation
@@ -128,6 +139,15 @@ ENGLISH_NAMES = {
     "hr": "Croatian", "sr": "Serbian", "sk": "Slovak", "lt": "Lithuanian",
     "lv": "Latvian", "et": "Estonian",
 }
+
+
+# A separator no artist or title contains — U+241F is the printable stand-in
+# for the unit separator, and it is not a character anybody types.
+OFFSET_SEP = "\u241f"
+
+
+def offset_key(artist, title):
+    return f"{artist}{OFFSET_SEP}{title}"
 
 
 def _gloss_table():
@@ -235,6 +255,31 @@ class Config:
         self.save()
         for listener in self._listeners:
             listener(None)
+
+    def sync_offset_for(self, track):
+        """This song's offset, or the one every other song gets."""
+        if track:
+            stored = (self._data.get("sync_offsets") or {}).get(
+                offset_key(*track))
+            if stored is not None:
+                try:
+                    return float(stored)
+                except (TypeError, ValueError):
+                    pass
+        return float(self._data.get("sync_offset") or 0.0)
+
+    def set_sync_offset_for(self, track, seconds):
+        """Remember an offset for one song, or forget it when it is zero."""
+        if not track:
+            self.set("sync_offset", seconds)
+            return
+        offsets = dict(self._data.get("sync_offsets") or {})
+        key = offset_key(*track)
+        if abs(seconds) < 0.001:
+            offsets.pop(key, None)
+        else:
+            offsets[key] = seconds
+        self.set("sync_offsets", offsets)
 
     def set(self, key, value):
         if self._data.get(key) == value:
