@@ -474,14 +474,20 @@ class Overlay(NSObject):
         return bool(config.get("glass") and GLASS_AVAILABLE)
 
     @objc.python_method
+    def _plated(self):
+        """Whether a bright desktop turns this row's glass into a panel."""
+        return self._glassed() and config.get("glass_on_light") != "glass"
+
+    @objc.python_method
     def _row_dark(self, slot):
         """Whether this row's text should be coloured for a dark ground.
 
-        With a tinted pane beneath it the answer is yes even on a white
-        desktop: the pane is what the words sit on, not the desktop.
+        With a dark panel beneath it the answer is yes even on a white
+        desktop: the panel is what the words sit on, not the desktop.
+        Left as glass, the desktop is the ground and the words go dark.
         """
         dark = self.dark_flags[slot] if slot < len(self.dark_flags) else True
-        return True if dark else self._glassed()
+        return True if dark else self._plated()
 
     @objc.python_method
     def _kinds_for(self, slot):
@@ -891,8 +897,9 @@ class Overlay(NSObject):
 
             # Judged per row: the desktop behind one line can be white while
             # the line under it lies over something dark.
-            over_light = not (self.dark_flags[i]
-                              if i < len(self.dark_flags) else True)
+            over_light = (not (self.dark_flags[i]
+                               if i < len(self.dark_flags) else True)
+                          and self._plated())
             pill.setHidden_(over_light)
             if plate is not None:
                 plate.setHidden_(not over_light)
