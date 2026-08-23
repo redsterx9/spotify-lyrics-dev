@@ -1,0 +1,575 @@
+"""Spotify playback state and time-synced lyric lookup."""
+
+import re
+import subprocess
+
+import requests
+
+from . import safety
+
+LRCLIB_BASE = "https://lrclib.net/api"
+NETEASE_BASE = "https://music.163.com/api"
+NETEASE_DURATION_TOLERANCE_MS = 5000
+NETEASE_MAX_TRIES = 4
+
+# Credits roll after the song's last sung line.
+CREDIT_LEAD_IN = 4.0
+CREDIT_GAP = 3.0
+CREDIT_MIN_GAP = 1.2
+# Two lyric lines this close together are one line and its translation, not
+# two things to sing.
+SAME_LINE_EPSILON = 0.05
+# A blank entry only clears the display if it opens a gap this long.
+BLANK_MIN_GAP = 8.0
+
+MUSICBRAINZ_BASE = "https://musicbrainz.org/ws/2"
+ACOUSTICBRAINZ_BASE = "https://acousticbrainz.org/api/v1"
+MUSICBRAINZ_HEADERS = {"User-Agent": "SpotifyLyricsOverlay/1.0 (personal use)"}
+BPM_DURATION_TOLERANCE_MS = 6000
+BPM_MAX_TRIES = 5
+BPM_MIN, BPM_MAX = 40, 220
+
+NETEASE_HEADERS = {
+    "User-Agent": "Mozilla/5.0",
+    "Referer": "https://music.163.com/",
+}
+
+CREDIT_RE = re.compile(
+    r"^\s*(作词|作曲|编曲|編曲|制作人|製作人|原唱|混音|母带|母帶|吉他|贝斯|貝斯|鼓|"
+    r"和声|和聲|录音|錄音|监制|監製|出品|发行|發行|词|詞|曲|OP|SP)\s*[:：]",
+    re.IGNORECASE,
+)
+
+# Credit roles arrive in Chinese from NetEase; the names beside them are kept
+# as written, since transliterating a person's name only garbles it.
+CREDIT_ROLES = {
+    "ko": {
+        "作词": "작사", "作詞": "작사", "词": "작사", "詞": "작사",
+        "作曲": "작곡", "曲": "작곡",
+        "编曲": "편곡", "編曲": "편곡",
+        "制作人": "프로듀서", "製作人": "프로듀서",
+        "原唱": "원곡", "混音": "믹싱",
+        "母带": "마스터링", "母帶": "마스터링",
+        "吉他": "기타", "贝斯": "베이스", "貝斯": "베이스", "鼓": "드럼",
+        "和声": "코러스", "和聲": "코러스",
+        "录音": "녹음", "錄音": "녹음",
+        "监制": "감수", "監製": "감수",
+        "出品": "제작", "发行": "배급", "發行": "배급",
+        "OP": "출판", "SP": "배급사",
+    },
+    "en": {
+        "作词": "Lyrics", "作詞": "Lyrics", "词": "Lyrics", "詞": "Lyrics",
+        "作曲": "Music", "曲": "Music",
+        "编曲": "Arrangement", "編曲": "Arrangement",
+        "制作人": "Producer", "製作人": "Producer",
+        "原唱": "Originally by", "混音": "Mixing",
+        "母带": "Mastering", "母帶": "Mastering",
+        "吉他": "Guitar", "贝斯": "Bass", "貝斯": "Bass", "鼓": "Drums",
+        "和声": "Backing vocals", "和聲": "Backing vocals",
+        "录音": "Recording", "錄音": "Recording",
+        "监制": "Supervision", "監製": "Supervision",
+        "出品": "Presented by", "发行": "Distribution", "發行": "Distribution",
+        "OP": "Publisher", "SP": "Sub-publisher",
+    },
+}
+
+SPOTIFY_BUNDLE_ID = "com.spotify.client"
+
+# Deliberately does not open with `tell application "System Events"`. That
+# needs its own Automation permission on top of Spotify's — two prompts, two
+# things that can be denied, and denying the one we only used to ask "is
+# Spotify running?" stopped the entire overlay with a -1743 nobody sees. The
+# running-application list answers that question without any permission.
+SPOTIFY_SCRIPT = '''
+tell application "Spotify"
+    if player state is stopped then return "STOPPED"
+    set n to name of current track
+    set a to artist of current track
+    set al to album of current track
+    set d to duration of current track
+    set p to player position
+    set s to player state as string
+    set art to ""
+    try
+        set art to artwork url of current track
+    end try
+    return n & "\t" & a & "\t" & al & "\t" & d & "\t" & p & "\t" & s & "\t" & art
+end tell
+'''
+
+
+def state_from_notification(info):
+    """Build the same state dict from Spotify's own broadcast.
+
+    Spotify posts every play, pause, seek and track change on the
+    distributed notification centre, carrying the whole track with it. That
+    is the same answer AppleScript takes ~200ms to fetch, delivered for free
+    and the instant it becomes true. Only the artwork URL is missing, so the
+    caller fills that in once per track.
+    """
+    try:
+        name = info.get("Name")
+        state = info.get("Player State")
+        if not name or state is None:
+            return None
+        return {
+            "name": str(name),
+            "artist": str(info.get("Artist") or ""),
+            "album": str(info.get("Album") or ""),
+            "duration": float(info.get("Duration") or 0) / 1000.0,
+            "position": float(info.get("Playback Position") or 0.0),
+            "playing": str(state) == "Playing",
+            "artwork": "",
+            "track_id": str(info.get("Track ID") or ""),
+        }
+    except (TypeError, ValueError):
+        return None
+
+
+# The last reason osascript gave for saying nothing. The poll runs several
+# times a second; a reason that has not changed is worth one line, not
+# thousands.
+_last_state_error = None
+
+
+def spotify_running():
+    """Whether Spotify is open, asked of the app list rather than scripted."""
+    from AppKit import NSWorkspace
+    return any(
+        app.bundleIdentifier() == SPOTIFY_BUNDLE_ID
+        for app in NSWorkspace.sharedWorkspace().runningApplications()
+    )
+
+
+def last_state_error():
+    """The reason state could not be read, for the doctor to report."""
+    return _last_state_error
+
+
+def _state_failed(detail):
+    """Say why playback state could not be read — once per new reason."""
+    global _last_state_error
+    detail = " ".join((detail or "").split())
+    if detail == _last_state_error:
+        return
+    _last_state_error = detail
+    safety.log(f"[Spotify 상태] {detail}")
+
+
+def get_spotify_state():
+    """What Spotify is playing, or None if that cannot be read.
+
+    Every failure used to come back as a bare None, which the caller cannot
+    tell apart from "nothing is playing" — so the one fault that stops the
+    whole app dead, macOS refusing the Apple Events permission, produced no
+    window, no log line and nothing to go on. The reason gets written down
+    now; the return value is unchanged.
+    """
+    global _last_state_error
+    if not spotify_running():
+        _last_state_error = None
+        return None
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", SPOTIFY_SCRIPT],
+            capture_output=True, timeout=3,
+            # osascript answers in UTF-8. `text=True` alone decodes with the
+            # locale's encoding instead, and an app launched from Finder
+            # inherits no LANG at all — Python then falls back to ASCII and
+            # the first Korean track name raises. It looked exactly like
+            # "nothing is playing": no lyrics, ever, until the app was
+            # started from a terminal that happened to set LANG.
+            encoding="utf-8", errors="replace",
+        )
+        out = result.stdout.strip()
+    except Exception as error:
+        _state_failed(f"osascript 를 실행하지 못했습니다: {error}")
+        return None
+
+    if not out:
+        # Not a normal answer: "not running" and "stopped" both say so out
+        # loud. Silence means osascript never got to ask — a refused
+        # permission, or Spotify not answering.
+        _state_failed(result.stderr.strip()
+                      or "osascript 가 아무 답도 주지 않았습니다")
+        return None
+
+    _last_state_error = None
+    if out in ("NOT_RUNNING", "STOPPED"):
+        return None
+
+    parts = out.split("\t")
+    if len(parts) < 6:
+        return None
+    name, artist, album, duration_ms, position, state = parts[:6]
+    artwork = parts[6] if len(parts) > 6 else ""
+    try:
+        return {
+            "name": name,
+            "artist": artist,
+            "album": album,
+            "duration": float(duration_ms) / 1000.0,
+            "position": float(position),
+            "playing": state == "playing",
+            "artwork": artwork,
+        }
+    except ValueError:
+        return None
+
+
+def parse_lrc(synced_text):
+    lines = []
+    tag_re = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
+    for raw_line in synced_text.split("\n"):
+        tags = tag_re.findall(raw_line)
+        if not tags:
+            continue
+        text = tag_re.sub("", raw_line).strip()
+        for minutes, seconds in tags:
+            lines.append((int(minutes) * 60 + float(seconds), text))
+    lines.sort(key=lambda item: item[0])
+    return lines
+
+
+def is_credit_line(text):
+    return bool(CREDIT_RE.match(text))
+
+
+def fetch_lyrics(artist, title, album, duration, show_credits=False,
+                 credit_lang="ko"):
+    """Return (lines, plain_only, credit_from, alternates).
+
+    `credit_from` is the index where the credits begin — they are always the
+    tail, since they get re-timed to roll after the last lyric. The overlay
+    draws them differently, so it has to be able to tell them apart, and by
+    then the role names have been localised past what CREDIT_RE matches.
+
+    `alternates` is one entry per body line: the text a bilingual file
+    stamped at the same moment, or "" when there was none.
+
+    `lines` only ever comes from real LRC timestamps. A song with no synced
+    lyrics reports plain_only=True and no lines — inventing timestamps from
+    the duration makes the overlay drift out of sync with the song.
+    """
+    meta = {"artist": artist, "title": title, "album": album}
+
+    lines, plain_only = _fetch_lrclib(artist, title, album, duration)
+    if lines:
+        # lrclib carries the timings but almost never the credits, so borrow
+        # those from NetEase rather than falling back to the track name.
+        extra = []
+        if show_credits and not any(is_credit_line(t) for _, t in lines):
+            extra = [
+                t for _, t in fetch_netease(artist, title, duration)
+                if is_credit_line(t)
+            ]
+        body, credits, alternates = _post_process(
+            lines, show_credits, duration, meta, credit_lang, extra
+        )
+        return body + credits, False, len(body), alternates
+
+    netease, translated = fetch_netease(
+        artist, title, duration, with_translation=True
+    )
+    if netease:
+        body, credits, alternates = _post_process(
+            netease, show_credits, duration, meta, credit_lang
+        )
+        alternates = _merge_translation(body, alternates, translated)
+        return body + credits, False, len(body), alternates
+
+    return [], plain_only, 0, []
+
+
+def _post_process(lines, show_credits, duration, meta=None, credit_lang="ko",
+                  extra_credits=()):
+    """Split into (body, credits), with the credits re-timed to the end.
+
+    Sources stamp credits at 00:00, so left alone they play as the opening
+    lines of the song instead of closing it out.
+    """
+    body, alternates = _split_bilingual(_drop_short_blanks(
+        [(t, text) for t, text in lines if not is_credit_line(text)]
+    ))
+    if not show_credits:
+        return body, [], alternates
+
+    found = [text for _, text in lines if is_credit_line(text)] or list(extra_credits)
+    # Close on the track itself either way, so the roll never ends on a
+    # source that simply had nothing to say.
+    credits = [_localize_credit(text, credit_lang) for text in found]
+    credits += _track_credits(meta)
+    if not credits:
+        return body, [], alternates
+
+    start = (body[-1][0] + CREDIT_LEAD_IN) if body else CREDIT_LEAD_IN
+    gap = CREDIT_GAP
+    room = duration - start
+    if room > 0 and len(credits) * gap > room:
+        gap = max(room / len(credits), CREDIT_MIN_GAP)
+
+    return (body,
+            [(start + i * gap, text) for i, text in enumerate(credits)],
+            alternates)
+
+
+def _restore_artist_name(lines, credited_as, artist):
+    """Swap NetEase's Chinese spelling of the artist for their own name.
+
+    Only for names NetEase itself lists as this song's artist — that is the
+    one case where we know the two spellings are the same person, so a
+    guest writer with a genuinely Chinese name is left alone.
+    """
+    aliases = [name for name in credited_as if name and name != artist]
+    if not aliases or not artist:
+        return lines
+    out = []
+    for stamp, text in lines:
+        for alias in aliases:
+            if alias in text:
+                text = text.replace(alias, artist)
+        out.append((stamp, text))
+    return out
+
+
+def _merge_translation(body, alternates, translated):
+    """Line up a separate translation track with the lyrics by timestamp."""
+    if not translated:
+        return alternates
+    by_time = {round(t, 2): text for t, text in translated if text.strip()}
+    merged = list(alternates)
+    for i, (stamp, _) in enumerate(body):
+        if merged[i]:
+            continue
+        found = by_time.get(round(stamp, 2))
+        if found is None:
+            # Sources round differently; accept the nearest within a beat.
+            for t, text in translated:
+                if abs(t - stamp) < SAME_LINE_EPSILON:
+                    found = text
+                    break
+        if found:
+            merged[i] = found
+    return merged
+
+
+def _split_bilingual(lines):
+    """Pull a second language back out of a bilingual lyric file.
+
+    Some uploads stamp the original and a translation at the *same* time,
+    one after the other. Read as lyrics, that shows a language nobody asked
+    for and puts two lines on screen for one line of singing.
+
+    Returns (lines, alternates) where alternates[i] is the extra text that
+    shared a timestamp with lines[i] — a ready-made human translation, which
+    beats anything a machine will produce for it.
+    """
+    out, alternates = [], []
+    for stamp, text in lines:
+        if out and abs(out[-1][0] - stamp) < SAME_LINE_EPSILON and not alternates[-1]:
+            alternates[-1] = text
+            continue
+        out.append((stamp, text))
+        alternates.append("")
+    return out, alternates
+
+
+def _localize_credit(text, lang):
+    """Render a credit's role in the reading language, keeping the name."""
+    match = CREDIT_RE.match(text)
+    if not match:
+        return text
+    roles = CREDIT_ROLES.get(lang) or CREDIT_ROLES["en"]
+    label = roles.get(match.group(1)) or roles.get(match.group(1).upper())
+    if not label:
+        return text
+    value = text[match.end():].strip()
+    return f"{label} · {value}" if value else label
+
+
+def _drop_short_blanks(lines):
+    """Remove blank markers that would wipe a line mid-phrase.
+
+    LRC files punctuate phrases with empty entries. Honouring one a couple
+    of seconds after a lyric blanks the display while it is still being
+    sung, so a blank only counts when it opens a real instrumental gap.
+    """
+    out = []
+    for i, (t, text) in enumerate(lines):
+        if text.strip():
+            out.append((t, text))
+            continue
+        next_t = lines[i + 1][0] if i + 1 < len(lines) else None
+        if next_t is not None and next_t - t >= BLANK_MIN_GAP:
+            out.append((t, text))
+    return out
+
+
+def _track_credits(meta):
+    if not meta:
+        return []
+    out = []
+    if meta.get("title"):
+        out.append(f"♪ {meta['title']}")
+    if meta.get("artist"):
+        out.append(meta["artist"])
+    album = meta.get("album")
+    if album and album != meta.get("title"):
+        out.append(album)
+    return out
+
+
+def fetch_bpm(artist, title, duration):
+    """Tempo for a track, or None.
+
+    Spotify's scripting interface exposes no tempo, so this goes through
+    MusicBrainz for an id and AcousticBrainz for the analysis. Recordings
+    are matched on length — the same title often covers live takes and
+    remasters at quite different tempos.
+    """
+    try:
+        query = f'artist:"{artist}" AND recording:"{title}"'
+        r = requests.get(
+            f"{MUSICBRAINZ_BASE}/recording/",
+            params={"query": query, "fmt": "json", "limit": 8},
+            headers=MUSICBRAINZ_HEADERS,
+            timeout=8,
+        )
+        if r.status_code != 200:
+            return None
+        recordings = r.json().get("recordings") or []
+    except Exception:
+        return None
+
+    target_ms = duration * 1000
+    ranked = sorted(
+        (
+            (abs((rec.get("length") or 0) - target_ms), rec.get("id"))
+            for rec in recordings
+            if rec.get("id")
+        ),
+    )
+
+    for delta, mbid in ranked[:BPM_MAX_TRIES]:
+        if delta > BPM_DURATION_TOLERANCE_MS:
+            break
+        try:
+            r = requests.get(
+                f"{ACOUSTICBRAINZ_BASE}/{mbid}/low-level", timeout=8
+            )
+            if r.status_code != 200:
+                continue
+            bpm = (r.json().get("rhythm") or {}).get("bpm")
+        except Exception:
+            continue
+        if bpm and BPM_MIN <= bpm <= BPM_MAX:
+            return float(bpm)
+
+    return None
+
+
+def _fetch_lrclib(artist, title, album, duration):
+    payloads = []
+    try:
+        r = requests.get(
+            f"{LRCLIB_BASE}/get",
+            params={
+                "artist_name": artist,
+                "track_name": title,
+                "album_name": album,
+                "duration": round(duration),
+            },
+            timeout=8,
+        )
+        if r.status_code == 200:
+            payloads.append(r.json())
+    except Exception:
+        pass
+
+    try:
+        r = requests.get(
+            f"{LRCLIB_BASE}/search",
+            params={"track_name": title, "artist_name": artist},
+            timeout=8,
+        )
+        if r.status_code == 200:
+            payloads.extend(r.json() or [])
+    except Exception:
+        pass
+
+    plain_only = False
+    for data in payloads:
+        synced = data.get("syncedLyrics")
+        if synced:
+            lines = parse_lrc(synced)
+            if lines:
+                return lines, False
+        if data.get("plainLyrics"):
+            plain_only = True
+    return [], plain_only
+
+
+def fetch_netease(artist, title, duration, with_translation=False):
+    """lrclib is thin on non-Western catalogues; NetEase fills many gaps.
+
+    With `with_translation`, returns (lines, translated) — the second being
+    NetEase's own translation track, empty when the song has none.
+    """
+    try:
+        r = requests.get(
+            f"{NETEASE_BASE}/search/get",
+            params={"s": f"{title} {artist}", "type": 1, "limit": 10},
+            headers=NETEASE_HEADERS,
+            timeout=8,
+        )
+        if r.status_code != 200:
+            return ([], []) if with_translation else []
+        songs = (r.json().get("result") or {}).get("songs") or []
+    except Exception:
+        return ([], []) if with_translation else []
+
+    target_ms = duration * 1000
+    candidates = sorted(
+        (
+            (abs(song.get("duration", 0) - target_ms), song.get("id"),
+             tuple(a.get("name", "") for a in (song.get("artists") or [])))
+            for song in songs
+            if abs(song.get("duration", 0) - target_ms)
+            <= NETEASE_DURATION_TOLERANCE_MS
+        ),
+        key=lambda item: item[0],
+    )
+
+    # The closest duration is often a remaster with no lyrics attached, so
+    # keep walking outward until a release actually has some.
+    for _, song_id, credited_as in candidates[:NETEASE_MAX_TRIES]:
+        try:
+            r = requests.get(
+                f"{NETEASE_BASE}/song/lyric",
+                params={"id": song_id, "lv": 1, "kv": 1, "tv": -1},
+                headers=NETEASE_HEADERS,
+                timeout=8,
+            )
+            if r.status_code != 200:
+                continue
+            payload = r.json()
+            lyric = (payload.get("lrc") or {}).get("lyric")
+        except Exception:
+            continue
+
+        lines = parse_lrc(lyric) if lyric else []
+        if lines:
+            # NetEase carries a human translation of its own for a lot of
+            # East Asian songs. Where it is the language the listener asked
+            # for, it is worth far more than anything we can machine out.
+            # NetEase writes every name in Chinese — 백예린 is filed as
+            # 白艺潾 — and those names end up in the credits. It also tells
+            # us what it calls this song's artist, so the ones that match
+            # can be put back into the name the listener knows.
+            lines = _restore_artist_name(lines, credited_as, artist)
+            translated = parse_lrc(
+                (payload.get("tlyric") or {}).get("lyric") or ""
+            )
+            return (lines, translated) if with_translation else lines
+
+    return ([], []) if with_translation else []

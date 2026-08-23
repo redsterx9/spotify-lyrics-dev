@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.log
+.DS_Store
+dist/
+build/
+.venv/
+*.egg-info/
+*.icns
+AppIcon.iconset/
+.venv*/
+scratchpad/

@@ -1,0 +1,13 @@
+# 필수
+pyobjc-framework-Cocoa>=10.0
+pyobjc-framework-Quartz>=10.0
+requests>=2.31
+
+# 앨범 커버에서 색 뽑기
+Pillow>=10.0
+
+# 발음 표기
+pykakasi>=2.2          # 일본어
+pypinyin>=0.51         # 중국어
+korean-romanizer>=0.25 # 한국어
+anyascii>=0.3          # 그 밖의 문자 (러시아어·태국어·그리스어 등)

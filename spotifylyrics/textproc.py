@@ -1,0 +1,495 @@
+"""Language detection, translation, and romanization of lyric lines."""
+
+import importlib.util
+import time
+
+import requests
+
+from .config import NATIVE_NAMES
+
+TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
+
+# A local model, if the listener happens to run one. Sentence translators
+# render a song one line at a time and lose the sense of it — 「埃を払う」
+# comes back as "pay the dust". A model that reads the whole song first
+# does far better, and it costs nothing and leaves the machine.
+LOCAL_URL = "http://localhost:11434"
+LOCAL_TIMEOUT = 240
+LOCAL_SYSTEM = (
+    "You translate song lyrics into {lang}.\n"
+    "Input is one line per row, each prefixed with a number and a pipe.\n"
+    "Rules:\n"
+    "- Reply with the same numbers, same count, one row each: N|translation\n"
+    "- Translate the meaning as it works in a song, not word by word.\n"
+    "- Read the whole song first; keep imagery and pronouns consistent.\n"
+    "- Keep profanity and slang as strong as the original. Do not soften "
+    "or censor anything.\n"
+    "- Leave a line in {lang} already as it is.\n"
+    "- No commentary, no headings, no blank rows."
+)
+
+SCRIPT_RANGES = [
+    ("ko", [(0xAC00, 0xD7A3), (0x1100, 0x11FF), (0x3130, 0x318F)]),
+    ("kana", [(0x3040, 0x309F), (0x30A0, 0x30FF)]),
+    ("han", [(0x4E00, 0x9FFF), (0x3400, 0x4DBF)]),
+    ("cyrillic", [(0x0400, 0x04FF)]),
+    ("arabic", [(0x0600, 0x06FF)]),
+    ("thai", [(0x0E00, 0x0E7F)]),
+    ("devanagari", [(0x0900, 0x097F)]),
+    ("hebrew", [(0x0590, 0x05FF)]),
+    ("greek", [(0x0370, 0x03FF)]),
+    ("latin", [(0x0041, 0x005A), (0x0061, 0x007A), (0x00C0, 0x024F)]),
+]
+
+SCRIPT_LANG = {
+    "cyrillic": "ru",
+    "arabic": "ar",
+    "thai": "th",
+    "devanagari": "hi",
+    "hebrew": "he",
+    "greek": "el",
+}
+
+
+def detect_language(texts):
+    """Identify the lyric language by script, falling back to the API.
+
+    Google's free endpoint misreports some CJK text as English, so decide
+    from the characters themselves and only ask the API for Latin script,
+    where there is no script signal to go on.
+    """
+    counts = {name: 0 for name, _ in SCRIPT_RANGES}
+    total = 0
+    for ch in "".join(texts):
+        cp = ord(ch)
+        for name, ranges in SCRIPT_RANGES:
+            if any(lo <= cp <= hi for lo, hi in ranges):
+                counts[name] += 1
+                total += 1
+                break
+
+    if not total:
+        return None
+
+    def ratio(name):
+        return counts[name] / total
+
+    if ratio("ko") >= 0.15:
+        return "ko"
+    if counts["kana"] and ratio("kana") + ratio("han") >= 0.10:
+        return "ja"
+    if ratio("han") >= 0.10:
+        return "zh"
+    for script, lang in SCRIPT_LANG.items():
+        if ratio(script) >= 0.20:
+            return lang
+
+    sample = "\n".join(t for t in texts if t.strip())[:400]
+    return _translate_chunk(sample, "en")[0] if sample else None
+
+
+def line_language(text):
+    """A single line's language, judged only from its own characters.
+
+    Deliberately script-only: asking the API per line would be far too slow,
+    and a lone line rarely carries enough signal for it anyway.
+    """
+    counts = {name: 0 for name, _ in SCRIPT_RANGES}
+    total = 0
+    for ch in text:
+        cp = ord(ch)
+        for name, ranges in SCRIPT_RANGES:
+            if any(lo <= cp <= hi for lo, hi in ranges):
+                counts[name] += 1
+                total += 1
+                break
+
+    if total < 2:
+        return None
+    if counts["ko"] / total >= 0.30:
+        return "ko"
+    if counts["kana"] / total >= 0.15:
+        return "ja"
+    if counts["han"] / total >= 0.20:
+        return "zh"
+    if counts["latin"] / total >= 0.85:
+        return "en"
+    return None
+
+
+_local_cache = {"checked": 0.0, "models": []}
+
+
+def local_models(force=False):
+    """Models a local Ollama offers, biggest first, or [] if it is not up.
+
+    Cached briefly: this is asked on every song, and a machine without
+    Ollama should not pay a connection refusal each time.
+    """
+    now = time.monotonic()
+    if not force and now - _local_cache["checked"] < 30.0:
+        return _local_cache["models"]
+
+    names = []
+    try:
+        r = requests.get(f"{LOCAL_URL}/api/tags", timeout=1.5)
+        if r.status_code == 200:
+            found = [
+                (m.get("name", ""), m.get("size", 0))
+                for m in r.json().get("models", [])
+            ]
+            # Bigger is the better guess when we know nothing else about them.
+            found.sort(key=lambda m: -m[1])
+            names = [name for name, _ in found if name]
+    except Exception:
+        names = []
+
+    _local_cache.update(checked=now, models=names)
+    return names
+
+
+def _translate_locally(texts, target_lang, model):
+    """Hand the whole song to a local model at once. None if it misbehaves."""
+    lang = NATIVE_NAMES.get(target_lang, target_lang)
+    body = "\n".join(f"{i + 1}|{t}" for i, t in enumerate(texts))
+    try:
+        r = requests.post(
+            f"{LOCAL_URL}/api/chat",
+            timeout=LOCAL_TIMEOUT,
+            json={
+                "model": model,
+                "stream": False,
+                "options": {"temperature": 0.2},
+                "messages": [
+                    {"role": "system", "content": LOCAL_SYSTEM.format(lang=lang)},
+                    {"role": "user", "content": body},
+                ],
+            },
+        )
+        if r.status_code != 200:
+            return None
+        content = r.json().get("message", {}).get("content", "")
+    except Exception:
+        return None
+
+    out = [""] * len(texts)
+    filled = 0
+    for row in content.splitlines():
+        number, sep, rest = row.partition("|")
+        if not sep:
+            continue
+        try:
+            index = int(number.strip()) - 1
+        except ValueError:
+            continue
+        if 0 <= index < len(texts) and not out[index]:
+            out[index] = rest.strip()
+            filled += 1
+
+    # A model that drifted off the format is worse than no model; the
+    # online translator still has the song.
+    if filled < len(texts) * 0.8:
+        return None
+    return out
+
+
+def translate_lines(texts, target_lang, skip_langs=(), model=None):
+    """Translate lines into `target_lang`, preserving blank-line positions.
+
+    Mixed-language lyrics are common — a Mandarin song with English hooks,
+    say. Judging the whole song and then translating every line puts a
+    Korean gloss under lines the listener already reads, so each line is
+    checked against the skip list on its own.
+    """
+    # Blank lines get swallowed by the batch endpoint and knock the mapping
+    # out of alignment, so translate only real lines and index back.
+    filled = [
+        (i, t) for i, t in enumerate(texts)
+        if t.strip() and line_language(t) not in skip_langs
+    ]
+    out = [""] * len(texts)
+
+    if model and filled:
+        # The model reads every line, including the ones already in a
+        # language the listener knows — that context is what it is for.
+        whole = _translate_locally(
+            [t for t in texts if t.strip()], target_lang, model
+        )
+        if whole is not None:
+            wanted = {i for i, _ in filled}
+            spoken = [i for i, t in enumerate(texts) if t.strip()]
+            for position, index in enumerate(spoken):
+                if index in wanted and position < len(whole):
+                    out[index] = whole[position]
+            return out
+
+    pos = 0
+    for chunk in _chunk_lines([t for _, t in filled]):
+        _, translated = _translate_chunk("\n".join(chunk), target_lang)
+        if translated is not None and len(translated) == len(chunk):
+            for (idx, _), value in zip(filled[pos:pos + len(chunk)], translated):
+                out[idx] = value.strip()
+        pos += len(chunk)
+
+    return out
+
+
+def _chunk_lines(texts, limit=1200):
+    chunk, size = [], 0
+    for text in texts:
+        if chunk and size + len(text) + 1 > limit:
+            yield chunk
+            chunk, size = [], 0
+        chunk.append(text)
+        size += len(text) + 1
+    if chunk:
+        yield chunk
+
+
+def _translate_chunk(text, target_lang):
+    params = {
+        "client": "gtx",
+        "sl": "auto",
+        "tl": target_lang,
+        "dt": "t",
+        "q": text,
+    }
+    try:
+        r = requests.get(
+            TRANSLATE_URL,
+            params=params,
+            timeout=10,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        if r.status_code != 200:
+            return None, None
+        data = r.json()
+    except Exception:
+        return None, None
+
+    lang = data[2] if len(data) > 2 else None
+    if not data or not data[0]:
+        return lang, None
+    joined = "".join(seg[0] for seg in data[0] if seg and seg[0])
+    return lang, joined.split("\n")
+
+
+def romanize_lines(texts, lang):
+    """Return a pronunciation guide per line, or None if unsupported."""
+    romanizer = romanizer_for(lang)
+    if romanizer is None:
+        return None
+    out = []
+    for text in texts:
+        if not text.strip():
+            out.append("")
+            continue
+        try:
+            out.append(romanizer(text))
+        except Exception:
+            out.append("")
+    return out
+
+
+# Scripts a general transliterator handles usefully.
+GENERIC_ROMANIZABLE = (
+    "ru", "uk", "bg", "sr", "el", "th", "ar", "he", "hi", "fa",
+    "bn", "ta", "ur", "ne", "si", "mn",
+)
+
+
+# Particles are written one way and said another. These two are the ones
+# everybody trips over, and they are the whole point of a reading guide.
+JA_PARTICLE_SOUND = {"は": "wa", "へ": "e"}
+
+# Kana that stand on their own as particles. Everything else in kana is the
+# tail of the word before it and must not be pushed away with a space.
+JA_PARTICLES = frozenset((
+    "は", "が", "を", "に", "へ", "と", "で", "も", "の", "や", "か", "ね",
+    "よ", "な", "さ", "ぞ", "ぜ", "わ", "ば", "から", "まで", "より", "ので",
+    "のに", "けど", "でも", "こそ", "しか", "だけ", "ほど", "さえ", "など",
+    "とか", "くらい", "ぐらい",
+))
+
+# pykakasi reads a lone 君 as the name suffix. In a lyric it is "you".
+JA_READING_FIX = {"君": "kimi"}
+
+# Case particles. A kana run that opens with one of these is a new phrase,
+# not the tail of the word before it.
+JA_PHRASE_STARTS = frozenset("がをにはへともので")
+# Past this length a kana run is its own words — pykakasi hands back whole
+# unsegmented phrases sometimes, and gluing one to the previous word makes
+# an unreadable snake.
+JA_TAIL_MAX = 5
+
+_HIRAGANA = range(0x3041, 0x309F)
+_JAPANESE_BLOCKS = ((0x3041, 0x30FF), (0x3400, 0x4DBF), (0x4E00, 0x9FFF))
+
+
+def _all_kana_tail(text):
+    return bool(text) and all(ord(ch) in _HIRAGANA for ch in text)
+
+
+def _has_japanese(text):
+    return any(
+        any(low <= ord(ch) <= high for low, high in _JAPANESE_BLOCKS)
+        for ch in text
+    )
+
+
+def _japanese_pieces(kks, text):
+    """pykakasi's pieces, with a leading particle pulled off a long run.
+
+    pykakasi gives up on a stretch of kana and returns it whole, so
+    「がある事を」 arrived as one lump and read "gaarukotowo". We cannot
+    segment Japanese properly here, but the particle it opens with is the
+    part a singer needs set apart, and that much is safe to take.
+    """
+    for part in kks.convert(text):
+        original = part.get("orig", "")
+        roman = part.get("hepburn", "")
+        if (_all_kana_tail(original) and len(original) > JA_TAIL_MAX
+                and original[0] in JA_PHRASE_STARTS):
+            head, rest = original[0], original[1:]
+            yield head, JA_PARTICLE_SOUND.get(head, _hepburn(kks, head)), True
+            # What follows the particle begins a phrase; it must not be
+            # glued back onto it by the okurigana rule below.
+            for i, piece in enumerate(_japanese_pieces(kks, rest)):
+                yield (piece[0], piece[1], True) if i == 0 else piece
+            continue
+        yield original, roman, False
+
+
+def _hepburn(kks, text):
+    return "".join(p.get("hepburn", "") for p in kks.convert(text))
+
+
+def _romanize_japanese(kks, text):
+    """Hepburn with the words held together and the particles let go.
+
+    pykakasi hands back one piece per chunk it recognises, which splits a
+    verb from its ending — 行き|ます came out "iki masu" — while a particle
+    like は kept its spelling instead of its sound. Both make a line
+    unsingable, which is the only thing the guide is for.
+    """
+    words = []
+    borrowed = False              # was the last piece plain Latin text?
+    for original, roman, standalone in _japanese_pieces(kks, text):
+        if not original.strip():
+            words.append("")      # a real space in the lyric; break the word
+            borrowed = False
+            continue
+        roman = roman.strip()
+        if not roman:
+            continue
+
+        # Latin words come back in fragments — "café" arrives as "caf"
+        # and "é" — and they are not Japanese to be spaced apart.
+        if not _has_japanese(original):
+            if borrowed and words and words[-1]:
+                words[-1] += roman
+            else:
+                words.append(roman)
+            borrowed = True
+            continue
+        # An okurigana tail belongs to a Japanese word, never to the Latin
+        # one before it: "OK だよ" is two words, not "OKdayo".
+        after_japanese = not borrowed
+        borrowed = False
+        roman = JA_READING_FIX.get(original, JA_PARTICLE_SOUND.get(original, roman))
+
+        joins = (
+            not standalone
+            and after_japanese
+            and words and words[-1]
+            and _all_kana_tail(original)
+            and original not in JA_PARTICLES
+            and len(original) <= JA_TAIL_MAX
+            and original[0] not in JA_PHRASE_STARTS
+        )
+        if not joins:
+            words.append(roman)
+            continue
+
+        # A small つ is not a syllable, it is the next consonant said twice;
+        # pykakasi spells it "tsu" because on its own that is what it is.
+        held = words[-1]
+        if held.endswith("tsu") and roman:
+            held = held[:-3] + roman[0]
+        words[-1] = held + roman
+
+    return " ".join(w for w in words if w)
+
+
+def _romanizer_for(lang):
+    if lang == "ja":
+        try:
+            import pykakasi
+        except ImportError:
+            return None
+        kks = pykakasi.kakasi()
+        return lambda t: _romanize_japanese(kks, t)
+
+    if lang == "zh":
+        try:
+            from pypinyin import pinyin, Style
+        except ImportError:
+            return None
+        return lambda t: " ".join(item[0] for item in pinyin(t, style=Style.TONE))
+
+    if lang == "ko":
+        try:
+            from korean_romanizer.romanizer import Romanizer
+        except ImportError:
+            return None
+        return lambda t: Romanizer(t).romanize()
+
+    # Everything else falls back to a general transliterator. It is rougher
+    # than the language-specific ones, but "Ya tebya lyublyu" still beats
+    # showing nothing for Cyrillic, Greek, Thai and the rest.
+    if lang in GENERIC_ROMANIZABLE:
+        try:
+            from anyascii import anyascii
+        except ImportError:
+            return None
+        return anyascii
+
+    return None
+
+
+# Which module each language needs, so we can answer "is it available?"
+# without paying to load it.
+ROMANIZER_MODULE = {
+    "ja": "pykakasi",
+    "zh": "pypinyin",
+    "ko": "korean_romanizer",
+}
+_romanizer_cache = {}
+
+
+def available_romanizers():
+    """Languages we could romanise, without loading a single dictionary.
+
+    Asking by importing cost 170MB at startup — pykakasi and pypinyin read
+    big tables in — and it was asked only to print a number in the settings
+    window. Someone who listens to Korean and English should never pay for
+    the Japanese dictionary.
+    """
+    candidates = ("ja", "zh", "ko") + tuple(GENERIC_ROMANIZABLE)
+    found = set()
+    for lang in candidates:
+        module = ROMANIZER_MODULE.get(lang, "anyascii")
+        if importlib.util.find_spec(module) is not None:
+            found.add(lang)
+    return found
+
+
+def romanizer_for(lang):
+    """The romanizer for `lang`, built once and kept.
+
+    Building pykakasi's converter is not free either, and a song asks for
+    the same language on every line.
+    """
+    if lang not in _romanizer_cache:
+        _romanizer_cache[lang] = _romanizer_for(lang)
+    return _romanizer_cache[lang]
