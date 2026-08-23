@@ -33,6 +33,28 @@ LRCLIB_DURATION_TOLERANCE = 10.0        # seconds, for search results only
 # artist that is all there is to go on.
 TITLE_ONLY_MIN = 0.9
 TITLE_ONLY_TOLERANCE_MS = 3000
+# Nobody writes "who made this" the same way twice. Spotify hands over one
+# string; the same record is filed at lrclib under any of
+#
+#     HYUKOH · Hyukoh · hyukoh · HYUKOH; Sunset Rollercoaster
+#     HYUKOH,Sunset Rollercoaster · 落日飛車 Sunset Rollercoaster
+#
+# so a collaboration matched nothing at all and the track fell through to
+# whatever a bare title search turned up. Each spelling is broken into the
+# names it contains and every one of them is tried.
+ARTIST_MIN = 0.72
+# A separator between two names. Not a space: "Daft Punk" is one artist.
+ARTIST_SPLIT = re.compile(
+    r"\s*(?:[,;&/／・、×✕+]|\bfeat\.?\b|\bfeaturing\b|\bwith\b|\bvs\.?\b)\s*",
+    re.IGNORECASE,
+)
+# …except where the script changes across one. Spotify files this act as
+# "落日飛車 Sunset Rollercoaster" — one artist under two writing systems,
+# and the sources index them separately.
+SCRIPT_SEAM = re.compile(
+    r"(?<=[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3])\s+(?=[A-Za-z])"
+    r"|(?<=[A-Za-z])\s+(?=[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3])"
+)
 
 # Credits roll after the song's last sung line.
 CREDIT_LEAD_IN = 4.0
@@ -312,6 +334,54 @@ def _title_key(text):
     return re.sub(r"[^0-9a-z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3]+", "", text)
 
 
+def artist_variants(artist):
+    """Every spelling of the credit worth asking a source about.
+
+    The whole string first — it is the most specific thing we know — then
+    each name inside it. Order matters: a search for the full credit that
+    happens to land is a better answer than one for the lead alone.
+    """
+    artist = (artist or "").strip()
+    if not artist:
+        return []
+    out = [artist]
+    parts = [p.strip() for p in ARTIST_SPLIT.split(artist) if p.strip()]
+    if len(parts) == 1:
+        parts = [p.strip() for p in SCRIPT_SEAM.split(artist) if p.strip()]
+    for part in parts:
+        if part not in out:
+            out.append(part)
+    return out
+
+
+def _name_key(text):
+    return re.sub(r"[^0-9a-z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3]+", "",
+                  unicodedata.normalize("NFKC", text or "").casefold())
+
+
+def artist_score(wanted, found):
+    """0..1 — how likely these two credits are the same act.
+
+    Compared name by name, so "HYUKOH" answers for
+    "HYUKOH; Sunset Rollercoaster" and the other way round. A shared name
+    is enough: a split single is still the record we asked for.
+    """
+    ours = {_name_key(v) for v in artist_variants(wanted)} - {""}
+    theirs = {_name_key(v) for v in artist_variants(found)} - {""}
+    if not ours or not theirs:
+        return 0.0
+    if ours & theirs:
+        return 1.0
+    best = 0.0
+    for a in ours:
+        for b in theirs:
+            if a in b or b in a:
+                best = max(best, 0.85)
+            else:
+                best = max(best, difflib.SequenceMatcher(None, a, b).ratio())
+    return best
+
+
 def title_score(wanted, found):
     """0..1 — how likely these two names are the same song."""
     a, b = _title_key(wanted), _title_key(found)
@@ -421,7 +491,12 @@ def _restore_artist_name(lines, credited_as, artist):
     one case where we know the two spellings are the same person, so a
     guest writer with a genuinely Chinese name is left alone.
     """
-    aliases = [name for name in credited_as if name and name != artist]
+    # Anything we already recognise is left alone. Without this a
+    # collaboration had its credits rewritten from "혁오" to the whole
+    # "HYUKOH, Sunset Rollercoaster" string Spotify happened to hand us.
+    known = {_name_key(v) for v in artist_variants(artist)}
+    aliases = [name for name in credited_as
+               if name and _name_key(name) not in known]
     if not aliases or not artist:
         return lines
     out = []
@@ -570,47 +645,36 @@ def fetch_bpm(artist, title, duration):
 
 
 def _fetch_lrclib(artist, title, album, duration):
-    payloads = []
-    try:
-        r = requests.get(
-            f"{LRCLIB_BASE}/get",
-            params={
-                "artist_name": artist,
-                "track_name": title,
-                "album_name": album,
-                "duration": round(duration),
-            },
-            timeout=8,
-        )
-        if r.status_code == 200:
-            payloads.append(r.json())
-    except Exception:
-        pass
+    """lrclib, asked once per way of spelling the artist.
 
-    try:
-        r = requests.get(
-            f"{LRCLIB_BASE}/search",
-            params={"track_name": title, "artist_name": artist},
-            timeout=8,
-        )
-        if r.status_code == 200:
-            # `/get` is matched by the server on artist, title, album and
-            # length, so its answer is trustworthy. `/search` is a list of
-            # everything that looked related, and taking the first entry
-            # with timings meant handing over some other song's lyrics.
-            found = []
-            for data in (r.json() or []):
-                score = title_score(title, data.get("trackName", ""))
-                if score < TITLE_MIN:
-                    continue
-                length = data.get("duration") or 0
-                if duration and abs(length - duration) > LRCLIB_DURATION_TOLERANCE:
-                    continue
-                found.append((-score, abs(length - duration), data))
-            payloads.extend(data for _, _, data in sorted(found,
-                                                          key=lambda x: x[:2]))
-    except Exception:
-        pass
+    A collaboration is filed under whichever credit the uploader typed, and
+    Spotify hands us a different one — so an exact `/get` on the string we
+    were given matched nothing at all for those tracks, and the search
+    beside it was asked the same unanswerable question.
+    """
+    payloads = []
+    names = artist_variants(artist) or [artist]
+
+    for name in names:
+        data = _lrclib_get(name, title, album, duration)
+        if data is not None:
+            payloads.append(data)
+            break
+
+    for name in names:
+        found = _lrclib_search(name, title, artist, duration)
+        if found:
+            payloads.extend(found)
+            break
+    else:
+        # None of the spellings we know matched anything. The remaining
+        # case is a name written in another script entirely — Spotify says
+        # 혁오, lrclib says HYUKOH, and no amount of string comparison
+        # bridges that. Ask for the title alone and let the clock decide:
+        # an exact name and a length inside two seconds is a narrow enough
+        # opening that the wrong song rarely fits through it, and the
+        # alternative for these tracks is no lyrics at all.
+        payloads.extend(_lrclib_by_title(title, duration))
 
     plain_only = False
     for data in payloads:
@@ -622,6 +686,82 @@ def _fetch_lrclib(artist, title, album, duration):
         if data.get("plainLyrics"):
             plain_only = True
     return [], plain_only
+
+
+def _lrclib_get(name, title, album, duration):
+    """The server matches this one on all four fields, so it needs no vetting."""
+    try:
+        r = requests.get(
+            f"{LRCLIB_BASE}/get",
+            params={
+                "artist_name": name,
+                "track_name": title,
+                "album_name": album,
+                "duration": round(duration),
+            },
+            timeout=8,
+        )
+        return r.json() if r.status_code == 200 else None
+    except Exception:
+        return None
+
+
+def _lrclib_search(name, title, artist, duration):
+    """Everything that looked related, cut down to what actually is.
+
+    All three have to agree. Title alone is not enough here: Phum Viphurit
+    has a "Little Balcony" too, four seconds from the one on AAA LIVE, and
+    a title-and-length match would have handed over the wrong song's words.
+    """
+    try:
+        r = requests.get(
+            f"{LRCLIB_BASE}/search",
+            params={"track_name": title, "artist_name": name},
+            timeout=8,
+        )
+        if r.status_code != 200:
+            return []
+        rows = r.json() or []
+    except Exception:
+        return []
+
+    found = []
+    for data in rows:
+        score = title_score(title, data.get("trackName", ""))
+        if score < TITLE_MIN:
+            continue
+        credit = artist_score(artist, data.get("artistName", ""))
+        if credit < ARTIST_MIN:
+            continue
+        length = data.get("duration") or 0
+        if duration and abs(length - duration) > LRCLIB_DURATION_TOLERANCE:
+            continue
+        found.append((-score, -credit, abs(length - duration), data))
+    return [data for *_, data in sorted(found, key=lambda x: x[:3])]
+
+
+def _lrclib_by_title(title, duration):
+    """Same name, same length, whoever it is filed under."""
+    if not duration:
+        return []
+    try:
+        r = requests.get(f"{LRCLIB_BASE}/search", params={"q": title},
+                         timeout=8)
+        if r.status_code != 200:
+            return []
+        rows = r.json() or []
+    except Exception:
+        return []
+
+    found = []
+    for data in rows:
+        if title_score(title, data.get("trackName", "")) < TITLE_ONLY_MIN:
+            continue
+        delta = abs((data.get("duration") or 0) - duration)
+        if delta > TITLE_ONLY_TOLERANCE_MS / 1000.0:
+            continue
+        found.append((delta, data))
+    return [data for _, data in sorted(found, key=lambda x: x[0])]
 
 
 def _netease_search(query):
@@ -645,12 +785,20 @@ def fetch_netease(artist, title, duration, with_translation=False):
     With `with_translation`, returns (lines, translated) — the second being
     NetEase's own translation track, empty when the song has none.
     """
-    songs = _netease_search(f"{title} {artist}")
+    # Once per spelling of the credit. NetEase writes artists in Chinese —
+    # 검정치마 is filed as 黑裙子 — so the name is never checked against the
+    # results; it is only used to ask a better question.
+    songs = []
+    for name in (artist_variants(artist) or [artist]):
+        songs = _netease_search(f"{title} {name}")
+        if _accepted(songs, title, duration, TITLE_MIN,
+                     NETEASE_DURATION_TOLERANCE_MS):
+            break
     strict = False
     if not _accepted(songs, title, duration, TITLE_MIN,
                      NETEASE_DURATION_TOLERANCE_MS):
-        # Nobody there answers to this name. Ask for the title on its own,
-        # and then insist on it.
+        # Nobody there answers to any of those names. Ask for the title on
+        # its own, and then insist on it.
         alone = _netease_search(title)
         if _accepted(alone, title, duration, TITLE_ONLY_MIN,
                      TITLE_ONLY_TOLERANCE_MS):
