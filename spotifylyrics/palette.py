@@ -134,7 +134,11 @@ DEFAULT_STOPS = [
 # separation, so the text there can sit closer to the album's real colours.
 PLAIN_DARK_BAND = (0.62, 0.95)
 PLAIN_LIGHT_BAND = (0.06, 0.30)
-GLASS_DARK_BAND = (0.52, 0.97)
+# The ceiling used to be 0.97, which is very nearly white — and a colour
+# forced that bright has no saturation left to give. Holding the top of the
+# band lower costs a little contrast and buys back the album's actual hues,
+# which is the whole reason the colour comes from the artwork at all.
+GLASS_DARK_BAND = (0.50, 0.88)
 GLASS_LIGHT_BAND = (0.10, 0.44)
 
 # A pronunciation or a translation is there to be glanced at, not read
@@ -244,7 +248,10 @@ def _at_luminance(rgb, target, glass, boost=True):
     """Restate a colour at a given brightness, keeping its hue."""
     hue, sat, val = colorsys.rgb_to_hsv(*rgb)
     if boost and sat > 0.05:
-        sat = min(1.0, sat * (1.30 if glass else 1.15) + 0.05)
+        # Glass — and the plate that stands in for it on a light desktop —
+        # separates the words from whatever is behind them, so the colour
+        # does not have to be safe. It can be the colour the record is.
+        sat = min(1.0, sat * (1.55 if glass else 1.15) + 0.05)
 
     low, high = 0.02, 1.0
     for _ in range(24):  # bisect on value, which is monotonic in luminance

@@ -118,6 +118,28 @@ CREDIT_ROLES = {
 }
 
 SPOTIFY_BUNDLE_ID = "com.spotify.client"
+MUSIC_BUNDLE_ID = "com.apple.Music"
+SPOTIFY_NOTIFICATION = "com.spotify.client.PlaybackStateChanged"
+MUSIC_NOTIFICATION = "com.apple.iTunes.playerInfo"
+
+# The two differ in three places and agree everywhere else: Spotify counts
+# a track's length in milliseconds and Music in seconds; Music has no
+# artwork URL to hand out, only the picture itself, which is far too much
+# to pull through osascript on every track; and Music's broadcast leaves
+# out the playback position, so a change there is a signal to go and ask
+# rather than an answer in itself.
+MUSIC_SCRIPT = '''
+tell application "Music"
+    if player state is stopped then return "STOPPED"
+    set n to name of current track
+    set a to artist of current track
+    set al to album of current track
+    set d to duration of current track
+    set p to player position
+    set s to player state as string
+    return n & "\t" & a & "\t" & al & "\t" & d & "\t" & p & "\t" & s
+end tell
+'''
 
 # Deliberately does not open with `tell application "System Events"`. That
 # needs its own Automation permission on top of Spotify's — two prompts, two
@@ -140,6 +162,72 @@ tell application "Spotify"
     return n & "\t" & a & "\t" & al & "\t" & d & "\t" & p & "\t" & s & "\t" & art
 end tell
 '''
+
+
+def get_music_state():
+    """What the Music app is playing, or None if that cannot be read."""
+    global _last_state_error
+    if not music_running():
+        _last_state_error = None
+        return None
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", MUSIC_SCRIPT],
+            capture_output=True, timeout=3,
+            encoding="utf-8", errors="replace",
+        )
+        out = result.stdout.strip()
+    except Exception as error:
+        _state_failed(f"osascript 를 실행하지 못했습니다: {error}")
+        return None
+
+    if not out:
+        _state_failed(result.stderr.strip()
+                      or "osascript 가 아무 답도 주지 않았습니다")
+        return None
+
+    _last_state_error = None
+    if out in ("NOT_RUNNING", "STOPPED"):
+        return None
+
+    parts = out.split("\t")
+    if len(parts) < 6:
+        return None
+    name, artist, album, duration, position, state = parts[:6]
+    try:
+        return {
+            "name": name,
+            "artist": artist,
+            "album": album,
+            # Music reports seconds where Spotify reports milliseconds.
+            "duration": float(duration),
+            "position": float(position),
+            "playing": state == "playing",
+            # No URL exists for it, so the palette falls back to its own.
+            "artwork": "",
+        }
+    except ValueError:
+        return None
+
+
+def can_control_music():
+    if not music_running():
+        return False
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", 'tell application "Music" to return name'],
+            capture_output=True, timeout=5,
+            encoding="utf-8", errors="replace",
+        )
+    except Exception:
+        return False
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def can_control_player():
+    """Whether the app we are reading will answer us."""
+    return (can_control_music() if active_player() == "music"
+            else can_control_spotify())
 
 
 def state_from_notification(info):
@@ -176,13 +264,87 @@ def state_from_notification(info):
 _last_state_error = None
 
 
-def spotify_running():
-    """Whether Spotify is open, asked of the app list rather than scripted."""
+def _running(bundle_id):
     from AppKit import NSWorkspace
     return any(
-        app.bundleIdentifier() == SPOTIFY_BUNDLE_ID
+        app.bundleIdentifier() == bundle_id
         for app in NSWorkspace.sharedWorkspace().runningApplications()
     )
+
+
+def spotify_running():
+    """Whether Spotify is open, asked of the app list rather than scripted."""
+    return _running(SPOTIFY_BUNDLE_ID)
+
+
+def music_running():
+    return _running(MUSIC_BUNDLE_ID)
+
+
+def player_choice():
+    """Which app the listener wants read: "spotify", "music", or None."""
+    from .config import config
+    want = config.get("player")
+    if want in ("spotify", "music"):
+        return want
+    return None
+
+
+def active_player():
+    """Which app to read now.
+
+    On auto, whichever is playing wins, and Spotify breaks the tie — it is
+    the one this app was built around and the only one that can hand over
+    an artwork URL.
+    """
+    want = player_choice()
+    if want:
+        return want
+    for name, running in (("spotify", spotify_running()),
+                          ("music", music_running())):
+        if running:
+            state = _read_player(name)
+            if state is not None and state["playing"]:
+                return name
+    if spotify_running():
+        return "spotify"
+    return "music" if music_running() else "spotify"
+
+
+def player_running(name=None):
+    name = name or active_player()
+    return music_running() if name == "music" else spotify_running()
+
+
+def get_player_state():
+    """Playback state from whichever app is being read."""
+    name = active_player()
+    if name == "music":
+        return _read_player("music")
+    state = _read_player("spotify")
+    if state is None and player_choice() is None and music_running():
+        # Spotify is open but idle and Music is playing; follow the music.
+        return _read_player("music")
+    return state
+
+
+def _read_player(name):
+    return get_music_state() if name == "music" else get_spotify_state()
+
+
+# What is playing, so the settings window can say whose timing the sync
+# dial is about to move. Held here rather than passed around: the window
+# and the controller never meet.
+_now_playing = None
+
+
+def set_now_playing(track):
+    global _now_playing
+    _now_playing = track
+
+
+def now_playing():
+    return _now_playing
 
 
 def last_state_error():

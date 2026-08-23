@@ -70,7 +70,7 @@ from .i18n import t
 from . import overlay as overlay_mod
 from .overlay import (GLASS_AVAILABLE, GLASS_CORNER, GLASS_CORNER_CURVE,
                       GLASS_CORNER_MAX_SHARE, SAVED_PREFIX, _overflow_mode)
-from . import backdrop, launcher, palette, textproc, updates
+from . import backdrop, launcher, palette, sources, textproc, updates
 
 WIDTH = 560
 HEIGHT = 620
@@ -461,7 +461,31 @@ class SettingsWindow(NSObject):
                  "The ♪ in the menu bar is usually enough. Turn on the Dock "
                  "icon if the menu bar is too full to show it."))
 
+        b.section(t("어디서 읽을지", "Where the music is"))
+        self.controls["player"] = b.popup(
+            t("재생 중인 앱", "Player"),
+            [t("자동", "Whichever is playing"), "Spotify",
+             t("음악", "Music")],
+            {"auto": 0, "spotify": 1, "music": 2}.get(config.get("player"), 0),
+            self, "changePlayer:",
+        )
+        b.note(t("자동은 지금 재생 중인 쪽을 따라갑니다. 음악 앱에는 앨범 커버 "
+                 "주소가 없어서 글자 색은 기본 팔레트를 씁니다.",
+                 "Whichever is playing follows the one that is. The Music "
+                 "app hands out no artwork URL, so the words there are "
+                 "coloured from the default palette."))
+
         b.section(t("자리", "Placement"))
+        screens = _screen_names()
+        if len(screens) > 1:
+            self.controls["screen"] = b.popup(
+                t("어느 화면에", "Which display"),
+                [t("메뉴 막대가 있는 화면", "The one with the menu bar")] + screens,
+                (screens.index(config.get("screen")) + 1
+                 if config.get("screen") in screens else 0),
+                self, "changeScreen:",
+            )
+            self._screens = screens
         self.controls["corner"] = b.popup(
             t("화면 어느 쪽에", "Corner"),
             [t(ko, en) for _, ko, en in CORNERS],
@@ -648,16 +672,27 @@ class SettingsWindow(NSObject):
                  "Cut — ends the line with an ellipsis."))
 
         b.section(t("가사가 넘어가는 시점", "Timing"))
+        track = sources.now_playing()
         self.controls["sync_offset"] = b.slider(
             t("가사를 앞당기기", "Shift lyrics earlier"), -3000, 3000,
-            round(config.get("sync_offset") * 1000), self,
+            round(config.sync_offset_for(track) * 1000), self,
             "changeSyncOffset:", key="sync_offset", unit="ms",
         )
+        self.sync_note = b.live_note(_sync_target_text())
         b.note(t("가사가 노래보다 늦으면 오른쪽으로, 빠르면 왼쪽으로 미세요. "
-                 "가사 파일마다 시작 지점이 조금씩 달라 곡에 따라 필요합니다.",
+                 "맞춘 값은 그 곡에 저장되고, 다음에 같은 곡을 틀면 그대로 "
+                 "적용됩니다. 아무것도 재생 중이 아닐 때 옮기면 기억해 둔 값이 "
+                 "없는 모든 곡의 기본값이 됩니다.",
                  "Drag right if the words arrive late, left if they arrive "
-                 "early. Every lyric file carries its own offset, so this is "
-                 "per-song by nature."))
+                 "early. What you set is remembered for that song and comes "
+                 "back with it. Move it while nothing is playing and it "
+                 "becomes the default for songs with no setting of their own."))
+        remembered = len(config.get("sync_offsets") or {})
+        if remembered:
+            b.buttons(
+                t(f"기억한 곡 {remembered}개", f"{remembered} songs remembered"),
+                [(t("모두 잊기", "Forget them all"), "forgetOffsets:")], self,
+            )
 
         b.section(t("곡이 끝난 뒤", "After the last line"))
         self.controls["show_credits"] = b.switch(
@@ -900,8 +935,23 @@ class SettingsWindow(NSObject):
 
     def changeSyncOffset_(self, sender):
         value = int(sender.doubleValue())
-        config.set("sync_offset", round(value / 1000.0, 3))
+        config.set_sync_offset_for(sources.now_playing(),
+                                   round(value / 1000.0, 3))
         self._show("sync_offset", value)
+        self._sync_target()
+
+    def forgetOffsets_(self, sender):
+        config.set("sync_offsets", {})
+        self._rebuild_tabs()
+
+    def changePlayer_(self, sender):
+        config.set("player",
+                   ["auto", "spotify", "music"][sender.indexOfSelectedItem()])
+
+    def changeScreen_(self, sender):
+        index = sender.indexOfSelectedItem()
+        screens = getattr(self, "_screens", [])
+        config.set("screen", "" if index == 0 else screens[index - 1])
 
     def changeOverflow_(self, sender):
         config.set("lyric_overflow", OVERFLOW_MODES[sender.indexOfSelectedItem()][0])
@@ -1202,9 +1252,17 @@ class SettingsWindow(NSObject):
         self.preview_phase = (self.preview_phase + 1 / 60.0) % 1.0
         self._repaint_previews()
 
+    @objc.python_method
+    def _sync_target(self):
+        note = getattr(self, "sync_note", None)
+        if note is not None:
+            note.setStringValue_(_sync_target_text())
+
     def stepMotionDemo_(self, timer):
         if not self.window.isVisible():
             return
+        # Cheap, and it keeps the sync row honest as songs change under it.
+        self._sync_target()
         tabs = self.window.contentView()
         # By index, not by label: the labels are translated now, and a
         # string comparison against one language quietly stops the sample
@@ -1430,6 +1488,16 @@ class _Builder:
             NSMakeSize(room, 10000), NSStringDrawingUsesLineFragmentOrigin
         )
         self._add(math.ceil(measured.size.height) + 12, label, indent=indent)
+
+    def live_note(self, text):
+        """A note whose words change while the window is open."""
+        label = NSTextField.labelWithString_(text)
+        label.setFont_(NSFont.systemFontOfSize_(11))
+        label.setTextColor_(NSColor.secondaryLabelColor())
+        label.cell().setWraps_(False)
+        label.cell().setLineBreakMode_(NSLineBreakByTruncatingTail)
+        self._add(22, label, indent=INDENT)
+        return label
 
     def switch(self, title, value, target, action, indent=0):
         label = NSTextField.labelWithString_(title)
@@ -2141,6 +2209,22 @@ def _restore_scroll(scroll, from_top):
                - scroll.contentSize().height)
     scroll.contentView().scrollToPoint_(NSMakePoint(0, min(from_top, span)))
     scroll.reflectScrolledClipView_(scroll.contentView())
+
+
+def _screen_names():
+    from AppKit import NSScreen
+    return [str(s.localizedName()) for s in NSScreen.screens()]
+
+
+def _sync_target_text():
+    """Whose timing the dial is about to move."""
+    track = sources.now_playing()
+    if not track:
+        return t("지금 재생 중인 곡이 없어 기본값을 바꿉니다",
+                 "Nothing playing — this changes the default")
+    artist, title = track
+    return t(f"지금 조정 중: {title} — {artist}",
+             f"Adjusting: {title} — {artist}")
 
 
 def _demo_aligns_right():
