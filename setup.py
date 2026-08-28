@@ -12,7 +12,7 @@ from setuptools import setup
 # build that cannot be signed cannot be sold.
 BUNDLE_NAME = "Spotify Lyrics"
 DISPLAY_NAME = "Spotify 가사"
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 
 setup(
     app=["main.py"],
