@@ -72,8 +72,15 @@ except ImportError:  # pragma: no cover - depends on the host OS
     NSGlassEffectViewStyleClear = NSGlassEffectViewStyleRegular = 0
     GLASS_AVAILABLE = False
 
-# NSStatusWindowLevel: high enough to ride over full-screen apps.
-OVERLAY_LEVEL = 25
+# NSStatusWindowLevel (25) is the usual home for something that rides over
+# full-screen apps, and it is enough for nearly everything. Some browsers
+# are not nearly everything: Dia keeps its full-screen chrome at 26, which
+# put the lyrics behind it — visible everywhere else, gone in that one app.
+#
+# Two above the status bar clears that and stays far below the levels that
+# matter: pop-up menus sit at 101 and the screen saver at 1000, so system
+# UI and alerts still come out on top of us, which is as it should be.
+OVERLAY_LEVEL = 27
 SPRING_MASS = 1.0
 MAX_SCROLL_STEP = 3
 _duration_cache = {}

@@ -145,7 +145,25 @@ def _screens(overlay):
     _line(OK, "오버레이 위치",
           f"x={int(frame.origin.x)} y={int(frame.origin.y)} "
           f"{int(frame.size.width)}x{int(frame.size.height)}")
-    _line(OK, "창 레벨", f"{overlay.window.level()} (25 여야 맨 위에 뜹니다)")
+    from .overlay import OVERLAY_LEVEL
+
+    level = overlay.window.level()
+    _line(OK if level >= OVERLAY_LEVEL else BAD, "창 레벨",
+          f"{level} (전체화면 앱 위에 뜨려면 {OVERLAY_LEVEL} 이상)")
+
+    # Anything sitting above us covers the lyrics wherever the two overlap.
+    import Quartz as _Q
+    listed = _Q.CGWindowListCopyWindowInfo(
+        _Q.kCGWindowListOptionOnScreenOnly, _Q.kCGNullWindowID) or []
+    higher = sorted({
+        (w.get("kCGWindowOwnerName") or "?", w.get("kCGWindowLayer"))
+        for w in listed
+        if (w.get("kCGWindowLayer") or 0) > level
+        and (w.get("kCGWindowOwnerName") or "") not in ("Window Server", "Dock")
+    }, key=lambda item: -item[1])[:4]
+    if higher:
+        _line(MEH, "우리보다 위에 있는 창",
+              ", ".join(f"{name}({lvl})" for name, lvl in higher))
     _line(OK if overlay.window.isVisible() else BAD,
           "창이 떠 있나", "예" if overlay.window.isVisible() else "아니오")
 
