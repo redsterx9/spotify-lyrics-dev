@@ -208,3 +208,23 @@ spotifylyrics/
 
 `dist/` 에 앱과 보낼 zip 이 만들어집니다. 파는 데 필요한 나머지 절차는
 [DISTRIBUTION.md](DISTRIBUTION.md) 에 정리해 뒀습니다.
+
+### 칩
+
+기본 빌드는 **universal2** 라서 애플 실리콘과 인텔 맥 양쪽에서 네이티브로
+돕니다. 보낼 파일이 하나면 되니 보통은 이걸 쓰면 됩니다. 받는 사람 칩이
+확실하고 내려받는 크기를 줄이고 싶을 때만 한쪽으로 잘라 냅니다.
+
+    ./package.sh                 # universal2 — 둘 다 (36MB)
+    ./package.sh --arch=x86_64   # 인텔만 (26MB)
+    ./package.sh --arch=arm64    # 애플 실리콘만 (24MB)
+
+셋 다 같은 번들에서 나옵니다. 한쪽 칩 빌드는 따로 빌드하는 게 아니라
+universal2 에서 반대쪽 기계어만 덜어낸 것이라, 기능이 어긋날 일이 없습니다.
+
+빌드한 앱이 정말 그 칩으로 돼 있는지는 이걸로 확인합니다:
+
+    tools/check_arch.sh "dist/Spotify Lyrics.app" universal2
+
+번들 안의 실행 파일·프레임워크·확장 모듈을 **하나도 빠짐없이** 훑습니다.
+`.so` 하나만 놓쳐도 앱은 켜지고 나서 그 기능을 쓸 때 죽기 때문입니다.
