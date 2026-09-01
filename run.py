@@ -9,6 +9,10 @@
     python3 run.py --toggle     flip between the two
     python3 run.py --quit       stop the running app
     python3 run.py --doctor     report why the overlay is not showing
+    python3 run.py --help       this list
+
+On Windows the same commands are spelled `SpotifyLyrics.exe --settings`
+and so on; nothing about the command line differs between the two.
 """
 
 import sys
@@ -16,4 +20,4 @@ import sys
 from spotifylyrics.app import main
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    sys.exit(main(sys.argv[1:]) or 0)

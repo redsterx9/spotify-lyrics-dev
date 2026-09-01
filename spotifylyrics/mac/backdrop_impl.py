@@ -1,4 +1,4 @@
-"""Reads how bright the screen is directly behind each lyric line.
+"""Reads how bright the screen is directly behind each lyric line, on a Mac.
 
 Split into a main-thread half that reads window geometry and a worker half
 that grabs pixels, because reading pixels is far too slow to sit in the
@@ -170,3 +170,13 @@ def _luminance(pixels, row_bytes, width, height,
             samples += 1
 
     return total / samples if samples else None
+
+
+# ------------------------------------------------------- backend interface
+#
+# `can_capture`, `request_capture`, `request_for` and `sample` above are the
+# whole contract, and `win/backdrop_impl.py` answers to the same four names.
+# The split into a main-thread half that reads window geometry and a worker
+# half that grabs pixels is not a Mac detail — reading pixels is far too
+# slow to sit in a render tick on either system — so it is part of the
+# interface rather than an implementation choice.

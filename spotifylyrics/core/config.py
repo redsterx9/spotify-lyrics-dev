@@ -3,7 +3,12 @@
 import json
 import os
 
-CONFIG_DIR = os.path.expanduser("~/.config/spotify-lyrics-overlay")
+from . import paths
+
+# Asked of `paths` rather than spelled out, so the same file lands in
+# ~/.config on a Mac and in %APPDATA% on Windows without either of those
+# spellings appearing here.
+CONFIG_DIR = paths.config_dir()
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 # A running copy watches this file so a second launch can hand it a command
 # — the way in when the menu bar is too full to show our icon.

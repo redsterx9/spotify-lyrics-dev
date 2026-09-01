@@ -10,22 +10,31 @@ both readings in the line that uses them, a change to one is a change to
 the other, and nothing can silently fall out of date.
 """
 
-from Foundation import NSLocale
-
+from . import platform as _platform
 from .config import config
 
 SUPPORTED = ("ko", "en")
 
 
-def system_language():
-    """The language macOS is set to, as one of ours."""
+def _preferred():
+    """The user's languages, best first, asked of whichever system we are on.
+
+    macOS answers with NSLocale.preferredLanguages; Windows answers with
+    GetUserPreferredUILanguages. Both hand back BCP-47 tags in the same
+    order of preference, so everything below this line is shared.
+    """
     try:
-        for tag in NSLocale.preferredLanguages() or []:
-            code = str(tag).split("-")[0].lower()
-            if code in SUPPORTED:
-                return code
+        return list(_platform.locale().preferred_languages() or [])
     except Exception:
-        pass
+        return []
+
+
+def system_language():
+    """The language the system is set to, as one of ours."""
+    for tag in _preferred():
+        code = str(tag).split("-")[0].split("_")[0].lower()
+        if code in SUPPORTED:
+            return code
     return "en"
 
 
@@ -48,11 +57,8 @@ def reading_language():
     Falls back to the system language even when we do not speak it — we
     cannot write its interface, but Google can translate into it.
     """
-    try:
-        for tag in NSLocale.preferredLanguages() or []:
-            code = str(tag).split("-")[0].lower()
-            if code:
-                return code
-    except Exception:
-        pass
+    for tag in _preferred():
+        code = str(tag).split("-")[0].split("_")[0].lower()
+        if code:
+            return code
     return "en"

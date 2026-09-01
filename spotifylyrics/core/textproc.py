@@ -9,7 +9,8 @@ import time
 
 import requests
 
-from .config import CONFIG_DIR, NATIVE_NAMES
+from . import paths
+from .config import NATIVE_NAMES
 
 TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
 
@@ -33,7 +34,11 @@ TRANSLATE_CLIENTS = ("gtx", "dict-chrome-ex", "at")
 # Two things follow from that. Answers are kept on disk, so the same song
 # is never paid for twice; and a refusal starts a cooldown that backs off,
 # so the app stops asking instead of hammering a door that is shut.
-CACHE_PATH = os.path.join(CONFIG_DIR, "translations.json")
+# A cache, so it goes where caches go — which on Windows is Local
+# AppData rather than the roaming profile that follows the user
+# between machines. Nobody wants a 4000-entry lyric cache copied
+# over the network at every login.
+CACHE_PATH = os.path.join(paths.cache_dir(), "translations.json")
 CACHE_LIMIT = 4000
 COOLDOWN_START = 60.0
 COOLDOWN_MAX = 900.0
@@ -108,7 +113,7 @@ def flush_cache():
         _cache_dirty = False
         payload = dict(cache)
     try:
-        os.makedirs(CONFIG_DIR, exist_ok=True)
+        paths.ensure(CACHE_PATH)
         tmp = CACHE_PATH + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False)

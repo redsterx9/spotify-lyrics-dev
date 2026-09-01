@@ -1,19 +1,13 @@
-"""Checks whether a newer build has been published, and installs it.
+"""What "signed by the same developer" means on a Mac, and how to swap builds.
 
-Deliberately not Sparkle. Sparkle is the right answer for an app with a
-signing identity and a server, and it brings a framework, an appcast, and
-an EdDSA key to manage. This ships one JSON file and a zip next to it:
+The half of updating that could not be shared. `core.updates` asks the feed
+and compares version numbers; this decides whether the thing that came back
+is allowed to run, which here means codesign and a Team ID.
 
-    { "version": "1.1.0",
-      "url": "https://…/Spotify-Lyrics-1.1.0.zip",
-      "notes": { "ko": "…", "en": "…" } }
-
-The download is only ever accepted when it is signed by the same team as
-the running app. That check is what makes this safe: without it, anyone
-who could answer for that URL could hand the Mac a program to run.
+That check is not a formality — it is the only thing standing between a
+hijacked feed and handing this Mac somebody else's program to run.
 """
 
-import json
 import os
 import plistlib
 import shutil
@@ -21,35 +15,7 @@ import subprocess
 import tempfile
 import urllib.request
 
-from .config import config
-from . import safety
-
-# Empty until there is somewhere real to ask. It used to hold a
-# `.invalid` placeholder — a TLD the DNS system is required never to
-# resolve — so the daily check could only ever fail, wrote a line into the
-# log every time it did, and the switch offering to "tell me about new
-# versions" quietly promised something no build could deliver. Empty is
-# honest: `configured()` is False, nothing is checked, and the settings
-# window leaves the switch out entirely.
-FEED_URL = ""
-TIMEOUT = 12
-
-
-def configured():
-    """Whether this build has an update channel at all."""
-    return FEED_URL.startswith("https://")
-
-
-def current_version():
-    """The running app's version, or None outside a bundle."""
-    bundle = _bundle_path()
-    if bundle is None:
-        return None
-    try:
-        with open(os.path.join(bundle, "Contents", "Info.plist"), "rb") as fh:
-            return plistlib.load(fh).get("CFBundleShortVersionString")
-    except (OSError, ValueError):
-        return None
+from ..core import safety
 
 
 def _bundle_path():
@@ -62,48 +28,16 @@ def _bundle_path():
     return here[:index + 4]
 
 
-def _newer(candidate, installed):
-    def parts(text):
-        out = []
-        for chunk in str(text or "0").split("."):
-            digits = "".join(c for c in chunk if c.isdigit())
-            out.append(int(digits) if digits else 0)
-        return out
-    a, b = parts(candidate), parts(installed)
-    a += [0] * (len(b) - len(a))
-    b += [0] * (len(a) - len(b))
-    return a > b
-
-
-def check(force=False):
-    """Ask the feed what the latest version is.
-
-    Returns the release dict when there is something newer, else None.
-    """
-    if not configured():
+def current_version():
+    """The running app's version, or None outside a bundle."""
+    bundle = _bundle_path()
+    if bundle is None:
         return None
-    if not force and not config.get("auto_update"):
-        return None
-    installed = current_version()
-    if installed is None:
-        return None                      # running from source; nothing to do
-
     try:
-        request = urllib.request.Request(
-            FEED_URL, headers={"User-Agent": f"SpotifyLyrics/{installed}"}
-        )
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-            release = json.load(response)
-    except Exception as error:
-        safety.log(f"[업데이트] 확인 실패: {error}")
+        with open(os.path.join(bundle, "Contents", "Info.plist"), "rb") as fh:
+            return plistlib.load(fh).get("CFBundleShortVersionString")
+    except (OSError, ValueError):
         return None
-
-    if not _newer(release.get("version"), installed):
-        return None
-    if not str(release.get("url", "")).startswith("https://"):
-        safety.log("[업데이트] https 가 아닌 주소는 받지 않습니다")
-        return None
-    return release
 
 
 def team_id(path):

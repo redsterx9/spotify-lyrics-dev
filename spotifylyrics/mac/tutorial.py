@@ -32,8 +32,8 @@ from AppKit import (
 from Foundation import NSObject, NSTimer, NSValue
 from Quartz import CABasicAnimation, CATransform3DIdentity
 
-from .i18n import t
-from .config import (
+from ..core.i18n import t
+from ..core.config import (
     COMMON_LANGUAGES,
     LANGUAGES,
     language_gloss,
@@ -52,10 +52,11 @@ from .settings_window import (
     preview_text,
     reading_sample as _reading_sample,
 )
-from . import backdrop, sources
+from . import backdrop_impl as backdrop
+from . import sources
 from . import overlay as overlay_mod
 from .overlay import GLASS_AVAILABLE, OVERLAY_LEVEL
-from . import textproc
+from ..core import textproc
 
 WIDTH = 620
 HEIGHT = 560

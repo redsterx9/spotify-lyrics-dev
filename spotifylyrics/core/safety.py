@@ -12,8 +12,10 @@ import os
 import time
 import traceback
 
-LOG_DIR = os.path.expanduser("~/Library/Logs")
-LOG_PATH = os.path.join(LOG_DIR, "SpotifyLyrics.log")
+from . import paths
+
+LOG_PATH = paths.log_path()
+LOG_DIR = os.path.dirname(LOG_PATH)
 
 _seen = {}
 REPEAT_SILENCE = 60.0     # seconds before the same fault is written again
@@ -22,7 +24,7 @@ REPEAT_SILENCE = 60.0     # seconds before the same fault is written again
 def log(message):
     """Append a line to the log, and never fail doing it."""
     try:
-        os.makedirs(LOG_DIR, exist_ok=True)
+        paths.ensure(LOG_PATH)
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         with open(LOG_PATH, "a", encoding="utf-8") as handle:
             handle.write(f"{stamp}  {message}\n")

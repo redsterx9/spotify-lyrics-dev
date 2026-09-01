@@ -59,18 +59,21 @@ from Foundation import (NSAttributedString, NSObject, NSTimer, NSURL,
                         NSValue)
 from Quartz import CABasicAnimation, CATransform3DIdentity
 
-from .config import (
+from ..core.config import (
     COMMON_LANGUAGES,
     native_name,
     LANGUAGES,
     match_language,
     config,
 )
-from .i18n import t
+from ..core.i18n import t
 from . import overlay as overlay_mod
 from .overlay import (GLASS_AVAILABLE, GLASS_CORNER, GLASS_CORNER_CURVE,
                       GLASS_CORNER_MAX_SHARE, SAVED_PREFIX, _overflow_mode)
-from . import backdrop, launcher, palette, sources, textproc, updates
+from ..core import textproc, updates
+from . import backdrop_impl as backdrop
+from . import launcher_impl as launcher
+from . import palette, sources
 
 WIDTH = 560
 HEIGHT = 620

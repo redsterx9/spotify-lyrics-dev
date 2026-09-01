@@ -54,8 +54,48 @@ from Quartz import (
     CATransform3DMakeTranslation,
 )
 
-from .config import config
-from . import safety
+from ..core.config import config
+from ..core import safety
+from ..core import geometry, motion as motion_mod
+from ..core.geometry import (      # noqa: F401  the overlay's proportions
+    ASSUMED_BPM,
+    BOTTOM_PAD,
+    CREDIT_MAX_LINES,
+    CREDIT_MEASURE_CAP,
+    FIELD_INSET,
+    FLOW_FPS,
+    FLOW_ROUND,
+    GLASS_CORNER,
+    GLASS_CORNER_MAX_SHARE,
+    GLASS_OPTICAL_LIFT,
+    GLASS_PAD_X,
+    GLASS_PAD_Y,
+    LINE_GAP,
+    MAX_SCROLL_STEP,
+    MIN_WIDTH,
+    PLATE_ALPHA,
+    PLATE_WHITE,
+    QUIET_ROW_EVERY,
+    REASSERT_INTERVAL,
+    ROW_GAP,
+    SIDE_PAD,
+    SLOT_ALPHA,
+    SLOT_ALPHA_LIGHT,
+    SLOT_COUNT,
+    SLOT_CURRENT,
+    SLOT_SCALE,
+    SUB_KINDS,
+    TEXT_SHADOW_BLUR,
+    TOP_PAD,
+    VISIBLE_ROWS,
+    WIDTH_SHARE,
+)
+from ..core.motion import (        # noqa: F401
+    DIP_FRAMES,
+    MOTION_PRESETS,
+    SAVED_PREFIX,
+    SPRING_MASS,
+)
 from . import palette
 
 # Liquid Glass is macOS 26 and up. Importing it unguarded would stop the app
@@ -80,119 +120,16 @@ except ImportError:  # pragma: no cover - depends on the host OS
 # Two above the status bar clears that and stays far below the levels that
 # matter: pop-up menus sit at 101 and the screen saver at 1000, so system
 # UI and alerts still come out on top of us, which is as it should be.
+# NSStatusWindowLevel (25) is the usual home for something that rides over
+# full-screen apps, and it is enough for nearly everything. Some browsers
+# are not nearly everything: Dia keeps its full-screen chrome at 26, which
+# put the lyrics behind it — visible everywhere else, gone in that one app.
+#
+# Two above the status bar clears that and stays far below the levels that
+# matter: pop-up menus sit at 101 and the screen saver at 1000, so system
+# UI and alerts still come out on top of us, which is as it should be.
 OVERLAY_LEVEL = 27
-SPRING_MASS = 1.0
-MAX_SCROLL_STEP = 3
-_duration_cache = {}
 
-# How the two apps we are matching move their lyrics. Apple Music rides a
-# SwiftUI spring; YouTube Music uses Material's "emphasized" curve, which
-# never overshoots but coasts to a long stop.
-SAVED_PREFIX = "saved:"
-MOTION_PRESETS = {
-    # Pulled further apart than the stock values: at 0.86 damping and a
-    # 0.45s ease the two were near-indistinguishable side by side.
-    "apple": {"kind": "spring", "response": 0.42, "damping": 0.72},
-    "youtube": {"kind": "ease", "duration": 0.68, "control": (0.05, 0.7, 0.1, 1.0)},
-    # Sails past the mark and drops back onto it — a loose spring, so the
-    # overshoot lands above the target rather than dipping below first.
-    "overshoot": {"kind": "spring", "response": 0.45, "damping": 0.55},
-    # Winds back before it rises — no shipping app does this, but it reads
-    # as deliberate anticipation rather than a plain slide.
-    "dip": {
-        "kind": "dip", "response": 0.50, "damping": 0.97,
-        "dip": 4.0, "wind": 0.13,
-    },
-    # The four above vary mostly in how much they overshoot. These vary in
-    # the other directions — how fast, and whether a spring is involved at
-    # all — so the list reads as a set of choices instead of one idea at
-    # four settings.
-    #
-    # Quick and done. Nothing to watch; the line is simply there.
-    "snap": {"kind": "spring", "response": 0.20, "damping": 1.0},
-    # Slow and heavy, arriving rather than moving. For a quiet desk.
-    "drift": {"kind": "spring", "response": 0.95, "damping": 1.0},
-    # Several visible swings before it settles. Loose on purpose.
-    "bounce": {"kind": "spring", "response": 0.55, "damping": 0.30},
-    # No spring anywhere: one even curve in, one out. Mechanical, calm,
-    # and the only one here that never passes its mark.
-    "glide": {"kind": "ease", "duration": 0.52, "control": (0.4, 0.0, 0.2, 1.0)},
-    # Holds still a beat, then goes — the pause is the whole effect.
-    "hold": {"kind": "ease", "duration": 0.62, "control": (0.9, 0.0, 0.15, 1.0)},
-}
-DIP_FRAMES = 10
-# Phase steps for the flowing gradient — quantised to keep images cached.
-# No quantising. It was there to keep the pattern-image cache warm, but a
-# fixed notch count cannot suit eight styles at once: a slow rotation moved
-# less than one notch per frame and so advanced in visible jerks. Drawing a
-# fresh image every frame costs 0.4ms — cheaper than the stutter.
-FLOW_ROUND = 5   # decimals, only so the cache key stays finite
-# The colour gets its own clock. The app's main tick is 10Hz — plenty for
-# advancing lyrics, but a colour that jumps ten times a second reads as a
-# stutter, not a flow.
-#
-# 24 rather than 30. Measured over twelve seconds, one animated style cost
-# 20% of a core against 4% for a still one — five times, paid continuously
-# by a menu-bar app somebody leaves open all day. 24 is film's own rate and
-# the drop is not visible on a slow colour drift; the rest of the saving
-# comes from sub-lines no longer being painted with a gradient at all.
-FLOW_FPS = 24.0
-# Stand-in tempo for songs with no BPM, so the colour keeps roughly the
-# pace it would have had if we had found one.
-ASSUMED_BPM = 110.0
-# How often the overlay insists on its place in the window list again.
-REASSERT_INTERVAL = 2.0
-# The line being sung is the one the eye is on; the rows above and below are
-# dimmer and smaller, and their colour drifts slowly. Repainting them on
-# every frame cost as much as the line that matters and showed nothing.
-QUIET_ROW_EVERY = 3
-
-# The window sizes itself to the song; these bound how far it may go.
-MIN_WIDTH = 320
-WIDTH_SHARE = 0.46
-
-SIDE_PAD = 20
-ROW_GAP = 6
-# Space between a lyric and its pronunciation/translation lines.
-LINE_GAP = 2
-BOTTOM_PAD = 10
-TOP_PAD = 10
-
-TEXT_SHADOW_BLUR = 6.0
-
-# On a white desktop a clear pane is barely a pane, and the words are then
-# asked to go dark to survive the brightness behind them — which is where
-# the album's colours die. A peach-and-lavender palette held under a 0.30
-# luminance ceiling is two muddy greys.
-#
-# Tinting the glass does not rescue it. Liquid Glass treats a tint as a
-# hue, not as an opacity, and a black tint at full strength over white
-# still comes back light. So on a light desktop the row stops being glass
-# and becomes a plate: one flat dark rounded rectangle, drawn by us, at a
-# darkness we choose. The words then have a night of their own to sit on
-# and can keep the full brightness and saturation they have on a dark
-# desktop. It reads as a deliberate second material rather than as glass
-# that has failed.
-PLATE_ALPHA = 0.80
-PLATE_WHITE = 0.05
-
-# Padding between the text and the edge of the glass panel.
-GLASS_PAD_X = 14
-GLASS_PAD_Y = 5
-# One corner radius, held constant no matter what the pill does.
-#
-# The radius used to be derived from the pill's own height, which meant the
-# shape changed identity as the text changed: half the height makes a
-# stadium, and a stadium's corner is a plain semicircle — Apple's curve is
-# only visible while the radius stays under half the height. Rows then
-# disagreed with each other, a one-line row reading as a capsule beside a
-# wrapped row that read as a rounded box. A fixed radius is what the system's
-# own glass does: the curve belongs to the material, not to the box.
-#
-# 16 is not a taste call: it is what this machine's own windows use.
-# `NSWindow._cornerRadius` reports 16.0, and a screen capture of a real
-# window corner, fitted, agrees.
-GLASS_CORNER = 16.0
 # Apple's corners are not arcs. Measured off a window corner on this screen,
 # a circle is the wrong shape by six times the residual of a superellipse —
 # the curve leaves the straight edge earlier and flattens through the
@@ -204,66 +141,8 @@ GLASS_CORNER = 16.0
 # previews, which have no glass to hand and would otherwise round with a
 # bezier arc, have to ask for the curve by name.
 GLASS_CORNER_CURVE = "continuous"     # kCACornerCurveContinuous
-# How much of a pill's height the corner may claim. At exactly half, any
-# curve whatsoever is a semicircle and the shape is a capsule — the smooth
-# corner has nowhere to happen. Backing off leaves a little straight edge
-# through the middle of the corner, which is the whole thing you are looking
-# at. Only short rows ever hit this; taller pills get the full 16.
-GLASS_CORNER_MAX_SHARE = 0.40
-# The pill is built from the font's line box, which reserves room under the
-# baseline for descenders. Hangul has none, so its ink sits high in that box
-# and the words read as lifted inside their own glass. Measured at 29pt:
-# 9.50pt of air above the ink against 10.50pt below. Half of that difference,
-# applied to the pill, centres it on the ink.
-#
-# It is a nudge, not a rule — Latin with real descenders (g, y) already
-# hangs low in the box and this pushes it 0.5pt lower still. That is the
-# trade, and it is set here rather than buried so it can be argued with.
-GLASS_OPTICAL_LIFT = 0.5
-# What an NSTextFieldCell keeps for itself at each end of the line.
-#
-# `attr.size().width` is the typographic advance, and the window was sized
-# from it directly — but the cell will not draw the string in that width. It
-# reserves this much on the left and on the right, so a field cut to the
-# advance truncates the last glyph and the longest line in the song loses its
-# final character. Measured as exactly 2.0 at every size, weight and script
-# tried (`cell.cellSize().width - attr.size().width` is a flat 4.0).
-#
-# It also moves the words: right-aligned text ends this far inside the
-# field's right edge, so a pill placed against that edge sits off the text.
-FIELD_INSET = 2.0
 
-# Five stacked slots, top to bottom: one off-screen above, prev, current,
-# next, one off-screen below. Lines scroll up through them by one step.
-SLOT_COUNT = 5
-# Fading toward white loses contrast far faster than fading toward black, so
-# the quiet rows have to be held much closer to full strength on light desktops.
-#
-# Raised from 0.42/0.55. Transparency makes a hierarchy against a flat
-# desktop and simply dissolves against a photograph — over album art or a
-# video the neighbouring lines were not quiet, they were illegible. The
-# hierarchy is carried by SLOT_SCALE, which a busy backdrop cannot erase;
-# these only need to say "not this one".
-SLOT_ALPHA = [0.0, 0.58, 1.0, 0.70, 0.0]
-SLOT_ALPHA_LIGHT = [0.0, 0.72, 1.0, 0.82, 0.0]
-# The playing line is the big one. This is a real font size per row rather
-# than a layer transform — AppKit owns the layers of its views and resets
-# any transform we set on the next layout pass.
-SLOT_SCALE = [0.72, 0.72, 1.0, 0.72, 0.72]
-# Credits are a roll of names, not something anyone sings along to. They get
-# the small size and a flat colour, and they may wrap as deep as this — at
-# that size three wrapped lines cost about what one lyric line does.
-# Credits are set small and in one flat colour, so they can take as many
-# lines as they need — a name cut off at "Ludwig Görans…" is worth nothing.
-CREDIT_MAX_LINES = 0       # NSTextField reads 0 as "no limit"
-CREDIT_MEASURE_CAP = 99    # _measure only needs "more than one" to wrap
-SLOT_CURRENT = 2
-VISIBLE_ROWS = 3
-
-# Sub-line kinds stacked under each lyric, in display order.
-SUB_KINDS = ("rom", "trans")
-
-
+_duration_cache = {}
 class Overlay(NSObject):
     def init(self):
         self = objc.super(Overlay, self).init()
@@ -1160,14 +1039,7 @@ def _measure(attr, max_width, max_lines=None):
             math.ceil(rect.size.height) + 2)
 
 
-def _window_for(extent):
-    """Window width that really holds a line of this advance width.
-
-    One place, so `_target_width` and `_extend_overflows` cannot drift: if
-    the second one calls a width "fits" that the first one stops growing at,
-    the line is cut and nothing wraps to save it.
-    """
-    return math.ceil(extent + 2 * FIELD_INSET) + 2 * SIDE_PAD
+_window_for = geometry.window_for
 
 
 def _widest_at(texts, size):
@@ -1184,16 +1056,8 @@ def _widest_at(texts, size):
     return widest
 
 
-def _overflow_mode():
-    """How a lyric wider than the window is handled."""
-    mode = config.get("lyric_overflow")
-    return mode if mode in ("truncate", "extend", "wrap") else "wrap"
-
-
-def _max_lines():
-    if _overflow_mode() != "wrap":
-        return 1
-    return max(2, min(int(config.get("lyric_max_lines")), 3))
+_overflow_mode = geometry.overflow_mode
+_max_lines = geometry.max_lines
 
 
 def _line_height(size):
@@ -1207,27 +1071,7 @@ def _line_height(size):
     return math.ceil(max(extent, size * 1.2)) + 2
 
 
-def _motion_spec():
-    """Motion parameters for the chosen reference or saved signature."""
-    preset = config.get("motion_preset")
-    if preset in MOTION_PRESETS:
-        return MOTION_PRESETS[preset]
-
-    if preset.startswith(SAVED_PREFIX):
-        name = preset[len(SAVED_PREFIX):]
-        for saved in config.get("saved_motions"):
-            if saved.get("name") == name:
-                return {
-                    "kind": "spring",
-                    "response": float(saved["response"]),
-                    "damping": float(saved["damping"]),
-                }
-
-    return {
-        "kind": "spring",
-        "response": float(config.get("motion_response")),
-        "damping": float(config.get("motion_damping")),
-    }
+_motion_spec = motion_mod.spec
 
 
 def motion(key_path):
@@ -1345,13 +1189,8 @@ def _scale_about_right(scale, anchor_x, anchor_y):
     )
 
 
-def _aligns_right():
-    """Lyrics hug whichever side of the screen the overlay sits on."""
-    return not config.get("corner").endswith("left")
-
-
-def _alpha(slot, dark_background):
-    return (SLOT_ALPHA if dark_background else SLOT_ALPHA_LIGHT)[slot]
+_aligns_right = geometry.aligns_right
+_alpha = geometry.alpha
 
 
 class _PatternField(NSTextField):
