@@ -5,62 +5,74 @@ code that asks the Mac what Spotify is playing. Everything here is plain
 Python and HTTP — the same lyrics, matched the same way, on either system —
 so it moved into `core` unchanged. Reading playback state is the half that
 could not come along; it lives behind `core.player` now.
+
+This file used to do three jobs at once: ask the sources, decide whether
+their answers were the right song, and assemble what the overlay draws.
+The deciding moved to `core.lyricmatch` and the asking to `core.lyricnet`,
+because the middle one turned out to be the whole problem.
+
+The short version of what changed, with the long version in
+`lyricmatch`'s docstring: a source's declared duration is not evidence.
+lrclib holds eight copies of 검정치마's Antifreeze with identical lyrics
+and declared lengths from 50 to 260 seconds for a five-minute song, and
+the old ±10s gate threw away all eight. Meanwhile the fallback that
+matched on a bare title and a three-second duration coincidence — with no
+check on the artist at all — is what put somebody else's words on screen,
+since lrclib has seventeen different songs called 청춘. Korean indie hits
+both of those at once, so the catalogue came out roughly half empty and
+part of the remainder was wrong.
+
+Now: every way of asking goes out at once rather than one at a time,
+everything that comes back is pooled, and `lyricmatch` ranks the pool on
+the title, the artist, the album, and the lyric file's own last timestamp
+— the only length in any of this that came from somebody who timed the
+words. The answer is written to a cache keyed on the song, so the second
+play of a track costs nothing.
 """
 
-import difflib
 import re
-import time
-import unicodedata
 
-import requests
-
-from . import safety
+from . import lyricnet, safety
+from .lyricmatch import (                      # noqa: F401  re-exported
+    ARTIST_MIN,
+    TITLE_MIN,
+    Candidate,
+    album_score,
+    artist_score,
+    artist_variants,
+    choose,
+    judge,
+    name_key,
+    search_title,
+    title_key,
+    title_score,
+)
 
 LRCLIB_BASE = "https://lrclib.net/api"
 NETEASE_BASE = "https://music.163.com/api"
-NETEASE_DURATION_TOLERANCE_MS = 5000
-NETEASE_MAX_TRIES = 4
-# Neither source is asked for a song; both are asked a question and hand
-# back a list. Ranking that list by length alone is how "Little Balcony"
-# came back with the words to "위잉위잉": a search for one 혁오 song returns
-# every 혁오 song, and whichever happened to run for about the same time
-# won. A song's title is the one thing both sources spell the way Spotify
-# does — NetEase translates the *artist* (검정치마 is filed as 黑裙子) but
-# leaves 째깍째깍, Antifreeze and 좋은 날 exactly as they are — so the title
-# is what a match has to be judged on. Below this, no lyrics at all: an
-# empty overlay is a smaller lie than the wrong song's words.
-TITLE_MIN = 0.62
-LRCLIB_DURATION_TOLERANCE = 10.0        # seconds, for search results only
-# A second pass, asked with the title alone. Spotify and NetEase do not
-# always agree on who made a record — a split single, a collaboration
-# album, a label reissue — and the artist-qualified search then finds
-# nothing at all. Searching the bare title finds it, so this pass exists;
-# it is held to an exact name and a tight length because without the
-# artist that is all there is to go on.
-TITLE_ONLY_MIN = 0.9
-TITLE_ONLY_TOLERANCE_MS = 3000
-# Nobody writes "who made this" the same way twice. Spotify hands over one
-# string; the same record is filed at lrclib under any of
-#
-#     HYUKOH · Hyukoh · hyukoh · HYUKOH; Sunset Rollercoaster
-#     HYUKOH,Sunset Rollercoaster · 落日飛車 Sunset Rollercoaster
-#
-# so a collaboration matched nothing at all and the track fell through to
-# whatever a bare title search turned up. Each spelling is broken into the
-# names it contains and every one of them is tried.
-ARTIST_MIN = 0.72
-# A separator between two names. Not a space: "Daft Punk" is one artist.
-ARTIST_SPLIT = re.compile(
-    r"\s*(?:[,;&/／・、×✕+]|\bfeat\.?\b|\bfeaturing\b|\bwith\b|\bvs\.?\b)\s*",
-    re.IGNORECASE,
-)
-# …except where the script changes across one. Spotify files this act as
-# "落日飛車 Sunset Rollercoaster" — one artist under two writing systems,
-# and the sources index them separately.
-SCRIPT_SEAM = re.compile(
-    r"(?<=[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3])\s+(?=[A-Za-z])"
-    r"|(?<=[A-Za-z])\s+(?=[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3])"
-)
+
+# How many spellings of the credit are worth *asking* about. The old code
+# ran the whole cascade once per spelling, which is where a collaboration
+# spent fifteen requests. Spellings are a matching problem, not a querying
+# one: every variant of each side is compared locally, for free, so the
+# queries only need the two that are most likely to be indexed.
+QUERY_ARTISTS = 2
+# When one answer is good enough to stop waiting for the others: the act
+# is recognised, and the title, the album and the clock all agree too. Set
+# where it is because the point of the fan-out is to see the whole field
+# before choosing — settling early is only safe when the row in hand is
+# about as good as a row can be, and a song that scores below this is
+# exactly the kind that used to get matched wrong.
+SETTLE_CONFIDENCE = 0.93
+# How many of NetEase's results are worth downloading. Its search answers
+# with metadata only, so each one costs a round trip — and the closest
+# match is often a remaster with no lyrics attached, so it is worth having
+# a second and third to fall through to.
+NETEASE_FETCH = 3
+NETEASE_HEADERS = {
+    "User-Agent": "Mozilla/5.0",
+    "Referer": "https://music.163.com/",
+}
 
 # Credits roll after the song's last sung line.
 CREDIT_LEAD_IN = 4.0
@@ -78,11 +90,6 @@ MUSICBRAINZ_HEADERS = {"User-Agent": "SpotifyLyricsOverlay/1.0 (personal use)"}
 BPM_DURATION_TOLERANCE_MS = 6000
 BPM_MAX_TRIES = 5
 BPM_MIN, BPM_MAX = 40, 220
-
-NETEASE_HEADERS = {
-    "User-Agent": "Mozilla/5.0",
-    "Referer": "https://music.163.com/",
-}
 
 CREDIT_RE = re.compile(
     r"^\s*(作词|作曲|编曲|編曲|制作人|製作人|原唱|混音|母带|母帶|吉他|贝斯|貝斯|鼓|"
@@ -122,10 +129,28 @@ CREDIT_ROLES = {
         "OP": "Publisher", "SP": "Sub-publisher",
     },
 }
+
+
+class Want:
+    """The track we are looking for, as the matcher wants to read it."""
+
+    __slots__ = ("artist", "title", "album", "duration")
+
+    def __init__(self, artist, title, album, duration):
+        self.artist = artist or ""
+        self.title = title or ""
+        self.album = album or ""
+        self.duration = float(duration or 0.0)
+
+    def __repr__(self):                         # pragma: no cover
+        return (f"<Want {self.artist!r} — {self.title!r} "
+                f"[{self.album!r}] {self.duration:.0f}s>")
+
+
 def parse_lrc(synced_text):
     lines = []
     tag_re = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
-    for raw_line in synced_text.split("\n"):
+    for raw_line in (synced_text or "").split("\n"):
         tags = tag_re.findall(raw_line)
         if not tags:
             continue
@@ -140,137 +165,393 @@ def is_credit_line(text):
     return bool(CREDIT_RE.match(text))
 
 
-def _title_key(text):
-    """A title reduced to what two spellings of the same song agree on.
+# --------------------------------------------------------------------------
+# lrclib
+# --------------------------------------------------------------------------
 
-    Bracketed tails go — "(Remix)", "[Live]", "(feat. …)" — along with a
-    trailing " - Remastered 2011" and every separator, so that the same
-    song written two ways lands on the same string.
+def _lrclib_jobs(want, broad):
+    """Ways of asking lrclib for this song, as callables to run at once.
+
+    Asked in two waves. The first wave is the questions that name both the
+    song and the act, which is nearly always enough; the second is the
+    wide net, and most songs never pay for it.
+
+    **Wave one.** The exact `/get` lands cleanly when all four fields
+    agree, which for a Western release they usually do. The title *as
+    Spotify wrote it* finds 실리카겔's "Tik Tak Tok", because that is how
+    it is filed. The title *stripped* finds Kangziwon's "Catchball",
+    because Spotify calls that track "Catchball - guitar version" and
+    lrclib does not do the stripping for us — asked raw, the search
+    returns nothing at all. That one query accounts for every remaster,
+    live take, instrumental and alternate version in a library.
+
+    **Wave two.** The second spelling of the credit, for a collaboration
+    filed under whichever name the uploader typed. The free-text `q`, for
+    records whose title and artist sit in fields we did not guess. And the
+    bare title, asked with no artist at all on purpose: lrclib filters
+    server-side on the name we send, and no server-side filter can know
+    that SE SO NEON and 새소년 are one band — but `lyricmatch` can, once
+    it has the row in hand.
+
+    That last one used to be where the wrong lyrics came from, and the
+    danger moved rather than the query: the matcher now refuses an
+    unverified title match unless the title is exact, the clock agrees,
+    the file covers the song, and no other act in the pool has a song by
+    that name.
     """
-    text = unicodedata.normalize("NFKC", text or "").casefold()
-    text = re.sub(r"[\(\[（【].*?[\)\]）】]", " ", text)
-    text = re.sub(r"\s[-–—]\s.*$", " ", text)
-    text = re.sub(r"\bfeat\.?\b.*$", " ", text)
-    text = re.sub(r"\bwith\b.*$", " ", text)
-    return re.sub(r"[^0-9a-z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3]+", "", text)
+    stripped = search_title(want.title) or want.title
+    names = artist_variants(want.artist)[:QUERY_ARTISTS]
+    lead = names[0] if names else want.artist
+    second = names[1] if len(names) > 1 else None
+
+    def search(params):
+        return lambda: lyricnet.get_json(f"{LRCLIB_BASE}/search", params=params)
+
+    if broad:
+        jobs = []
+        if second:
+            jobs.append(search({"track_name": stripped, "artist_name": second}))
+        jobs.append(search({"q": f"{stripped} {lead}".strip()}))
+        jobs.append(search({"q": stripped}))
+        return jobs
+
+    def get_exact():
+        return lyricnet.get_json(f"{LRCLIB_BASE}/get", params={
+            "artist_name": want.artist,
+            "track_name": want.title,
+            "album_name": want.album,
+            "duration": round(want.duration),
+        })
+
+    jobs = [
+        get_exact,
+        search({"track_name": want.title, "artist_name": lead}),
+    ]
+    if title_key(stripped) != title_key(want.title):
+        jobs.append(search({"track_name": stripped, "artist_name": lead}))
+    return jobs
 
 
-def artist_variants(artist):
-    """Every spelling of the credit worth asking a source about.
+def _lrclib_candidates(payloads):
+    """Everything lrclib had to say, pooled and de-duplicated.
 
-    The whole string first — it is the most specific thing we know — then
-    each name inside it. Order matters: a search for the full credit that
-    happens to land is a better answer than one for the lead alone.
+    lrclib returns the lyrics inline with the search results, so these
+    arrive fully loaded — there is no second round trip to rank for, and
+    the matcher can weigh the words themselves rather than a promise about
+    them. It is also why the five queries above are affordable: they each
+    bring back the answer, not a pointer to it.
     """
-    artist = (artist or "").strip()
-    if not artist:
-        return []
-    out = [artist]
-    parts = [p.strip() for p in ARTIST_SPLIT.split(artist) if p.strip()]
-    if len(parts) == 1:
-        parts = [p.strip() for p in SCRIPT_SEAM.split(artist) if p.strip()]
-    for part in parts:
-        if part not in out:
-            out.append(part)
+    out, seen = [], set()
+    for payload in payloads:
+        if payload is None:
+            continue
+        rows = payload if isinstance(payload, list) else [payload]
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            ident = row.get("id")
+            if ident is not None:
+                if ident in seen:
+                    continue
+                seen.add(ident)
+            lines = parse_lrc(row.get("syncedLyrics") or "")
+            out.append(Candidate(
+                source="lrclib",
+                ident=ident,
+                title=row.get("trackName") or row.get("name") or "",
+                artist=row.get("artistName") or "",
+                album=row.get("albumName") or "",
+                duration=row.get("duration") or 0,
+                synced=bool(lines),
+                lines=lines,
+                has_plain=bool(row.get("plainLyrics")),
+            ))
     return out
 
 
-# Chinese is written two ways and the sources do not agree on which.
-# Spotify hands over 我是一隻魚 and 落日飛車; NetEase files 我是一只鱼 and
-# 落日飞车. Character by character those are 60% and 50% alike — just under
-# the bar — so a track that used to have lyrics stopped having them. What
-# the two spellings do share is the reading, and pypinyin is already here
-# for the pronunciation guide.
-#
-# Kana rules a string out: Japanese kanji would be read as Chinese and
-# could bridge two titles that have nothing to do with each other.
-_HAN = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
-_KANA = re.compile(r"[\u3040-\u30ff]")
-_pinyin = None
+# --------------------------------------------------------------------------
+# NetEase
+# --------------------------------------------------------------------------
 
+def _netease_jobs(want, broad=False):
+    """Two searches: the song with its artist, and the song alone.
 
-def _reading_key(text):
-    """How a Chinese string is said, or None when it is not Chinese."""
-    global _pinyin
-    if not text or _KANA.search(text) or not _HAN.search(text):
-        return None
-    if _pinyin is None:
-        try:
-            from pypinyin import lazy_pinyin
-            _pinyin = lazy_pinyin
-        except ImportError:                     # pragma: no cover
-            _pinyin = False
-    if not _pinyin:
-        return None
-    try:
-        return re.sub(r"[^0-9a-z]+", "", "".join(_pinyin(text)).casefold())
-    except Exception:
-        return None
-
-
-def _reading_match(a, b, direct):
-    """`direct`, raised to what the two readings say if they agree.
-
-    `a` is always the side Spotify gave us, and it is checked first on
-    purpose: pypinyin's tables cost 56MB and 63ms to load, and a search for
-    a Korean song routinely turns up Chinese-titled results. Reading `a`
-    first means only somebody actually playing Chinese music ever pays for
-    the dictionary.
+    NetEase writes artists in Chinese — 검정치마 is filed as 黑裙子, 백예린
+    as 白艺潾 — so the name in the query is a hint rather than a filter, and
+    the title-only search is often the one that lands. They ride along with
+    the lrclib waves, in the same breath, because by the time we know
+    whether lrclib answered it is too late to start a round trip for free.
     """
-    ra = _reading_key(a)
-    if not ra:
-        return direct
-    rb = _reading_key(b)
-    if not rb:
-        return direct
-    if ra == rb:
-        return 1.0
-    if ra in rb or rb in ra:
-        return max(direct, 0.9)
-    return max(direct, difflib.SequenceMatcher(None, ra, rb).ratio())
+    stripped = search_title(want.title) or want.title
+    names = artist_variants(want.artist)[:1]
+    lead = names[0] if names else want.artist
+
+    def search(query):
+        return lambda: lyricnet.get_json(
+            f"{NETEASE_BASE}/search/get",
+            params={"s": query, "type": 1, "limit": 10},
+            headers=NETEASE_HEADERS,
+        )
+
+    if broad:
+        return [search(stripped)]
+    return [search(f"{stripped} {lead}".strip())]
 
 
-def _name_key(text):
-    return re.sub(r"[^0-9a-z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3]+", "",
-                  unicodedata.normalize("NFKC", text or "").casefold())
+def _netease_candidates(want, payloads):
+    """NetEase's search results as candidates, with no lyrics yet."""
+    out, seen = [], set()
+    for payload in payloads:
+        if not isinstance(payload, dict):
+            continue
+        songs = (payload.get("result") or {}).get("songs") or []
+        for song in songs:
+            ident = song.get("id")
+            if ident is None or ident in seen:
+                continue
+            seen.add(ident)
+            credited = [a.get("name", "") for a in (song.get("artists") or [])]
+            out.append(Candidate(
+                source="netease",
+                ident=ident,
+                title=song.get("name") or "",
+                artist=" / ".join(n for n in credited if n),
+                album=((song.get("album") or {}).get("name") or ""),
+                duration=(song.get("duration") or 0) / 1000.0,
+                synced=True,          # assumed until the fetch says otherwise
+                payload=credited,
+            ))
+    return out
 
 
-def artist_score(wanted, found):
-    """0..1 — how likely these two credits are the same act.
+def _netease_load(want, candidates):
+    """Download the lyrics for the most promising of these, in parallel.
 
-    Compared name by name, so "HYUKOH" answers for
-    "HYUKOH; Sunset Rollercoaster" and the other way round. A shared name
-    is enough: a split single is still the record we asked for.
+    NetEase's closest match is often a remaster or a karaoke cut with no
+    lyrics attached, which is why more than one is fetched: the matcher
+    gets to choose between what actually arrived rather than between
+    promises.
     """
-    ours = {_name_key(v) for v in artist_variants(wanted)} - {""}
-    theirs = {_name_key(v) for v in artist_variants(found)} - {""}
-    if not ours or not theirs:
-        return 0.0
-    if ours & theirs:
-        return 1.0
-    best = 0.0
-    for a in ours:
-        for b in theirs:
-            if a in b or b in a:
-                pair = 0.85
-            else:
-                pair = difflib.SequenceMatcher(None, a, b).ratio()
-            best = max(best, _reading_match(a, b, pair))
-    return best
+    ranked = []
+    for candidate in candidates:
+        verdict = judge(want, candidate)
+        if verdict is not None:
+            ranked.append((verdict.tier, -verdict.confidence, candidate))
+    if not ranked:
+        return []
+    ranked.sort(key=lambda row: row[:2])
+    picked = [row[2] for row in ranked[:NETEASE_FETCH]]
+
+    def fetch(candidate):
+        return lambda: lyricnet.get_json(
+            f"{NETEASE_BASE}/song/lyric",
+            params={"id": candidate.ident, "lv": 1, "kv": 1, "tv": -1},
+            headers=NETEASE_HEADERS,
+        )
+
+    out = []
+    for candidate, payload in zip(picked,
+                                  lyricnet.gather(fetch(c) for c in picked)):
+        if not isinstance(payload, dict):
+            continue
+        lines = parse_lrc((payload.get("lrc") or {}).get("lyric") or "")
+        if not lines:
+            candidate.synced = False
+            continue
+        # NetEase writes every name in Chinese — 백예린 is filed as 白艺潾 —
+        # and those names end up in the credits. It also tells us what it
+        # calls this song's artist, so the ones that match can be put back
+        # into the name the listener knows.
+        candidate.lines = _restore_artist_name(
+            lines, candidate.payload or [], want.artist)
+        # NetEase carries a human translation of its own for a lot of East
+        # Asian songs. Where it is the language the listener asked for, it
+        # is worth far more than anything we can machine out.
+        candidate.translated = parse_lrc(
+            (payload.get("tlyric") or {}).get("lyric") or "")
+        out.append(candidate)
+    return out
 
 
-def title_score(wanted, found):
-    """0..1 — how likely these two names are the same song."""
-    a, b = _title_key(wanted), _title_key(found)
-    if not a or not b:
-        return 0.0
-    if a == b:
-        return 1.0
-    # One inside the other covers "좋은 날" against "좋은 날 (Inst.)" and the
-    # handful of releases that append a subtitle we did not strip.
-    if a in b or b in a:
-        return _reading_match(a, b, 0.9)
-    return _reading_match(a, b, difflib.SequenceMatcher(None, a, b).ratio())
+def _restore_artist_name(lines, credited_as, artist):
+    """Swap NetEase's Chinese spelling of the artist for their own name.
+
+    Only for names NetEase itself lists as this song's artist — that is the
+    one case where we know the two spellings are the same person, so a
+    guest writer with a genuinely Chinese name is left alone.
+
+    Anything we already recognise is left alone too. Without that a
+    collaboration had its credits rewritten from "혁오" to the whole
+    "HYUKOH, Sunset Rollercoaster" string Spotify happened to hand us.
+    """
+    known = {name_key(v) for v in artist_variants(artist)}
+    aliases = [name for name in credited_as
+               if name and name_key(name) not in known]
+    if not aliases or not artist:
+        return lines
+    out = []
+    for stamp, text in lines:
+        for alias in aliases:
+            if alias in text:
+                text = text.replace(alias, artist)
+        out.append((stamp, text))
+    return out
+
+
+# --------------------------------------------------------------------------
+# The lookup
+# --------------------------------------------------------------------------
+
+def _netease_credits(want, candidates=None):
+    """Credit lines borrowed from NetEase, for a song lrclib timed.
+
+    lrclib carries the timings and almost never the credits; NetEase
+    carries the credits and stamps them all at 00:00. So when the roll is
+    switched on and the winning file has no credits in it, the roll is
+    filled from the other source rather than from the track name alone.
+
+    Only reached when the listener has the credit roll on. It is the one
+    request in here that buys nothing the overlay needs to sing, so it is
+    not made on the off chance — and when the lookup settled on wave one
+    there may be no NetEase search to reuse, in which case this runs its
+    own.
+    """
+    if not candidates:
+        candidates = _netease_candidates(
+            want, lyricnet.gather(_netease_jobs(want)))
+    for candidate in _netease_load(want, candidates):
+        found = [text for _, text in candidate.lines if is_credit_line(text)]
+        if found:
+            return found
+    return []
+
+
+def resolve(artist, title, album, duration, want_credits=False,
+            use_cache=True):
+    """Find this song's words. Returns the stored entry for the track.
+
+    The whole network side of the lookup, and nothing that depends on how
+    the listener has the overlay set up — which is what makes it
+    cacheable. Switching reading language or turning the credit roll on
+    re-renders from the same stored answer instead of asking the internet
+    again.
+
+    The entry has `lines`, `translated`, `plain_only`, `credits`,
+    `credits_checked` and `matched`; `matched` is what the answer came
+    from and how confident the match was, which is what the log line and
+    the doctor report.
+    """
+    want = Want(artist, title, album, duration)
+    key = lyricnet.cache_key(artist, title, album, duration)
+
+    if use_cache:
+        entry = lyricnet.recall(key)
+        if entry is not None:
+            if not (want_credits and not entry.get("credits_checked")
+                    and entry.get("lines")):
+                return entry
+            # Cached while the roll was switched off. The words are good;
+            # go back for the credits alone and write them in beside them.
+            found = _netease_credits(want)
+            return lyricnet.remember(
+                key, lyricnet.entry_lines(entry),
+                lyricnet.entry_lines(entry, "translated"),
+                plain_only=False, matched=entry.get("matched") or {},
+                credits=found, credits_checked=True,
+            )
+
+    # Two waves, each asked all at once and each read as it arrives. Most
+    # songs are settled by the first thing that comes back from wave one
+    # and never reach wave two — and because the answers are read in the
+    # order they *land* rather than the order they were asked, a clean
+    # match is on screen in one round trip instead of after the slowest
+    # of six.
+    rows, netease_rows = [], []
+    best, plain_only = None, False
+
+    for broad in (False, True):
+        lrclib_jobs = _lrclib_jobs(want, broad)
+        netease_jobs = _netease_jobs(want, broad)
+        split = len(lrclib_jobs)
+        settled = False
+
+        for index, payload in lyricnet.race(lrclib_jobs + netease_jobs):
+            if index >= split:
+                netease_rows.append(payload)
+                continue
+            rows.append(payload)
+            # Good enough to stop asking: the act is recognised and the
+            # title, album and clock all agree. Anything less certain
+            # waits for the rest of the field, because the alternative is
+            # taking the first row that cleared a bar — which is the
+            # mistake this whole rewrite is here to undo.
+            verdict, _ = choose(want, _lrclib_candidates([payload]),
+                                allow_unverified=False)
+            if verdict is not None and verdict.tier == 1 \
+                    and verdict.confidence >= SETTLE_CONFIDENCE:
+                best, settled = verdict, True
+                break
+
+        if settled:
+            break
+
+        pool = _lrclib_candidates(rows)
+        best, found_plain = choose(want, pool)
+        # Accumulated rather than assigned: wave two re-judges wave one's
+        # rows too, but it must not forget that wave one already turned up
+        # an un-timed copy. "No time-synced lyrics" and "no lyrics" are
+        # different things to tell the listener.
+        plain_only = plain_only or found_plain
+        if best is not None:
+            break
+
+        # lrclib is the better source for this — community-timed, and it
+        # spells Korean names the way Korea does — so NetEase's downloads
+        # are only paid for once lrclib has come back with nothing we
+        # believe. Its searches have already run, alongside lrclib's, so
+        # what is left to pay for is the words themselves.
+        netease_pool = _netease_candidates(want, netease_rows)
+        if netease_pool:
+            loaded = _netease_load(want, netease_pool)
+            found, netease_plain = choose(want, loaded)
+            plain_only = plain_only or netease_plain
+            if found is not None:
+                best = found
+                break
+
+    netease_pool = _netease_candidates(want, netease_rows)
+
+    if best is None:
+        return lyricnet.remember(key, [], plain_only=bool(plain_only),
+                                 credits=[], credits_checked=True)
+
+    candidate = best.candidate
+    matched = {
+        "source": candidate.source,
+        "id": candidate.ident,
+        "artist": candidate.artist,
+        "title": candidate.title,
+        "album": candidate.album,
+        "duration": candidate.duration,
+        "tier": best.tier,
+        "confidence": round(best.confidence, 3),
+    }
+    safety.log(
+        f"lyrics: {artist} — {title} -> {candidate.source} "
+        f"tier{best.tier} conf={best.confidence:.2f} "
+        f"[{candidate.artist} — {candidate.title}]"
+    )
+
+    credits = [text for _, text in candidate.lines if is_credit_line(text)]
+    checked = bool(credits) or not want_credits
+    if want_credits and not credits and candidate.source != "netease":
+        credits = _netease_credits(want, netease_pool)
+        checked = True
+
+    return lyricnet.remember(
+        key, candidate.lines, candidate.translated, plain_only=False,
+        matched=matched, credits=credits, credits_checked=checked,
+    )
 
 
 def fetch_lyrics(artist, title, album, duration, show_credits=False,
@@ -289,34 +570,19 @@ def fetch_lyrics(artist, title, album, duration, show_credits=False,
     lyrics reports plain_only=True and no lines — inventing timestamps from
     the duration makes the overlay drift out of sync with the song.
     """
+    entry = resolve(artist, title, album, duration, want_credits=show_credits)
+    lines = lyricnet.entry_lines(entry)
+    if not lines:
+        return [], bool(entry.get("plain_only")), 0, []
+
     meta = {"artist": artist, "title": title, "album": album}
-
-    lines, plain_only = _fetch_lrclib(artist, title, album, duration)
-    if lines:
-        # lrclib carries the timings but almost never the credits, so borrow
-        # those from NetEase rather than falling back to the track name.
-        extra = []
-        if show_credits and not any(is_credit_line(t) for _, t in lines):
-            extra = [
-                t for _, t in fetch_netease(artist, title, duration)
-                if is_credit_line(t)
-            ]
-        body, credits, alternates = _post_process(
-            lines, show_credits, duration, meta, credit_lang, extra
-        )
-        return body + credits, False, len(body), alternates
-
-    netease, translated = fetch_netease(
-        artist, title, duration, with_translation=True
+    body, credits, alternates = _post_process(
+        lines, show_credits, duration, meta, credit_lang,
+        entry.get("credits") or (),
     )
-    if netease:
-        body, credits, alternates = _post_process(
-            netease, show_credits, duration, meta, credit_lang
-        )
-        alternates = _merge_translation(body, alternates, translated)
-        return body + credits, False, len(body), alternates
-
-    return [], plain_only, 0, []
+    alternates = _merge_translation(
+        body, alternates, lyricnet.entry_lines(entry, "translated"))
+    return body + credits, False, len(body), alternates
 
 
 def _post_process(lines, show_credits, duration, meta=None, credit_lang="ko",
@@ -351,40 +617,6 @@ def _post_process(lines, show_credits, duration, meta=None, credit_lang="ko",
             alternates)
 
 
-def _accepted(songs, title, duration, floor, tolerance_ms):
-    """Whether any of these is plausibly the song we asked for."""
-    target_ms = duration * 1000
-    return any(
-        abs(song.get("duration", 0) - target_ms) <= tolerance_ms
-        and title_score(title, song.get("name", "")) >= floor
-        for song in songs
-    )
-
-
-def _restore_artist_name(lines, credited_as, artist):
-    """Swap NetEase's Chinese spelling of the artist for their own name.
-
-    Only for names NetEase itself lists as this song's artist — that is the
-    one case where we know the two spellings are the same person, so a
-    guest writer with a genuinely Chinese name is left alone.
-    """
-    # Anything we already recognise is left alone. Without this a
-    # collaboration had its credits rewritten from "혁오" to the whole
-    # "HYUKOH, Sunset Rollercoaster" string Spotify happened to hand us.
-    known = {_name_key(v) for v in artist_variants(artist)}
-    aliases = [name for name in credited_as
-               if name and _name_key(name) not in known]
-    if not aliases or not artist:
-        return lines
-    out = []
-    for stamp, text in lines:
-        for alias in aliases:
-            if alias in text:
-                text = text.replace(alias, artist)
-        out.append((stamp, text))
-    return out
-
-
 def _merge_translation(body, alternates, translated):
     """Line up a separate translation track with the lyrics by timestamp."""
     if not translated:
@@ -392,6 +624,8 @@ def _merge_translation(body, alternates, translated):
     by_time = {round(t, 2): text for t, text in translated if text.strip()}
     merged = list(alternates)
     for i, (stamp, _) in enumerate(body):
+        if i >= len(merged):
+            break
         if merged[i]:
             continue
         found = by_time.get(round(stamp, 2))
@@ -472,6 +706,32 @@ def _track_credits(meta):
     return out
 
 
+def fetch_netease(artist, title, duration, with_translation=False):
+    """NetEase on its own, for the handful of callers that ask for it by name.
+
+    The main lookup reaches NetEase through `resolve`, which runs its
+    searches alongside lrclib's. This is the standalone door, kept because
+    the settings window's doctor and the Mac app's older call sites use it.
+    """
+    want = Want(artist, title, "", duration)
+    candidates = _netease_candidates(want, lyricnet.gather(_netease_jobs(want)))
+    loaded = _netease_load(want, candidates)
+    best, _plain = choose(want, loaded)
+    if best is None:
+        return ([], []) if with_translation else []
+    lines = best.candidate.lines
+    return (lines, best.candidate.translated) if with_translation else lines
+
+
+def forget(artist=None, title=None, album=None, duration=None):
+    """Throw away what we decided for a song, so the next play asks again.
+
+    The honest answer to "these are the wrong lyrics". Without an argument,
+    forgets everything.
+    """
+    lyricnet.forget(artist, title, album, duration)
+
+
 def fetch_bpm(artist, title, duration):
     """Tempo for a track, or None.
 
@@ -480,259 +740,34 @@ def fetch_bpm(artist, title, duration):
     are matched on length — the same title often covers live takes and
     remasters at quite different tempos.
     """
-    try:
-        query = f'artist:"{artist}" AND recording:"{title}"'
-        r = requests.get(
-            f"{MUSICBRAINZ_BASE}/recording/",
-            params={"query": query, "fmt": "json", "limit": 8},
-            headers=MUSICBRAINZ_HEADERS,
-            timeout=8,
-        )
-        if r.status_code != 200:
-            return None
-        recordings = r.json().get("recordings") or []
-    except Exception:
+    query = f'artist:"{artist}" AND recording:"{title}"'
+    payload = lyricnet.get_json(
+        f"{MUSICBRAINZ_BASE}/recording/",
+        params={"query": query, "fmt": "json", "limit": 8},
+        headers=MUSICBRAINZ_HEADERS,
+    )
+    if not isinstance(payload, dict):
         return None
+    recordings = payload.get("recordings") or []
 
     target_ms = duration * 1000
     ranked = sorted(
-        (
-            (abs((rec.get("length") or 0) - target_ms), rec.get("id"))
-            for rec in recordings
-            if rec.get("id")
-        ),
+        (abs((rec.get("length") or 0) - target_ms), rec.get("id"))
+        for rec in recordings if rec.get("id")
     )
-
-    for delta, mbid in ranked[:BPM_MAX_TRIES]:
-        if delta > BPM_DURATION_TOLERANCE_MS:
-            break
-        try:
-            r = requests.get(
-                f"{ACOUSTICBRAINZ_BASE}/{mbid}/low-level", timeout=8
-            )
-            if r.status_code != 200:
-                continue
-            bpm = (r.json().get("rhythm") or {}).get("bpm")
-        except Exception:
-            continue
-        if bpm and BPM_MIN <= bpm <= BPM_MAX:
-            return float(bpm)
-
-    return None
-
-
-def _fetch_lrclib(artist, title, album, duration):
-    """lrclib, asked once per way of spelling the artist.
-
-    A collaboration is filed under whichever credit the uploader typed, and
-    Spotify hands us a different one — so an exact `/get` on the string we
-    were given matched nothing at all for those tracks, and the search
-    beside it was asked the same unanswerable question.
-    """
-    payloads = []
-    names = artist_variants(artist) or [artist]
-
-    for name in names:
-        data = _lrclib_get(name, title, album, duration)
-        if data is not None:
-            payloads.append(data)
-            break
-
-    for name in names:
-        found = _lrclib_search(name, title, artist, duration)
-        if found:
-            payloads.extend(found)
-            break
-    else:
-        # None of the spellings we know matched anything. The remaining
-        # case is a name written in another script entirely — Spotify says
-        # 혁오, lrclib says HYUKOH, and no amount of string comparison
-        # bridges that. Ask for the title alone and let the clock decide:
-        # an exact name and a length inside two seconds is a narrow enough
-        # opening that the wrong song rarely fits through it, and the
-        # alternative for these tracks is no lyrics at all.
-        payloads.extend(_lrclib_by_title(title, duration))
-
-    plain_only = False
-    for data in payloads:
-        synced = data.get("syncedLyrics")
-        if synced:
-            lines = parse_lrc(synced)
-            if lines:
-                return lines, False
-        if data.get("plainLyrics"):
-            plain_only = True
-    return [], plain_only
-
-
-def _lrclib_get(name, title, album, duration):
-    """The server matches this one on all four fields, so it needs no vetting."""
-    try:
-        r = requests.get(
-            f"{LRCLIB_BASE}/get",
-            params={
-                "artist_name": name,
-                "track_name": title,
-                "album_name": album,
-                "duration": round(duration),
-            },
-            timeout=8,
-        )
-        return r.json() if r.status_code == 200 else None
-    except Exception:
+    tries = [mbid for delta, mbid in ranked[:BPM_MAX_TRIES]
+             if delta <= BPM_DURATION_TOLERANCE_MS]
+    if not tries:
         return None
 
+    def analysis(mbid):
+        return lambda: lyricnet.get_json(
+            f"{ACOUSTICBRAINZ_BASE}/{mbid}/low-level")
 
-def _lrclib_search(name, title, artist, duration):
-    """Everything that looked related, cut down to what actually is.
-
-    All three have to agree. Title alone is not enough here: Phum Viphurit
-    has a "Little Balcony" too, four seconds from the one on AAA LIVE, and
-    a title-and-length match would have handed over the wrong song's words.
-    """
-    try:
-        r = requests.get(
-            f"{LRCLIB_BASE}/search",
-            params={"track_name": title, "artist_name": name},
-            timeout=8,
-        )
-        if r.status_code != 200:
-            return []
-        rows = r.json() or []
-    except Exception:
-        return []
-
-    found = []
-    for data in rows:
-        score = title_score(title, data.get("trackName", ""))
-        if score < TITLE_MIN:
+    for found in lyricnet.gather(analysis(mbid) for mbid in tries):
+        if not isinstance(found, dict):
             continue
-        credit = artist_score(artist, data.get("artistName", ""))
-        if credit < ARTIST_MIN:
-            continue
-        length = data.get("duration") or 0
-        if duration and abs(length - duration) > LRCLIB_DURATION_TOLERANCE:
-            continue
-        found.append((-score, -credit, abs(length - duration), data))
-    return [data for *_, data in sorted(found, key=lambda x: x[:3])]
-
-
-def _lrclib_by_title(title, duration):
-    """Same name, same length, whoever it is filed under."""
-    if not duration:
-        return []
-    try:
-        r = requests.get(f"{LRCLIB_BASE}/search", params={"q": title},
-                         timeout=8)
-        if r.status_code != 200:
-            return []
-        rows = r.json() or []
-    except Exception:
-        return []
-
-    found = []
-    for data in rows:
-        if title_score(title, data.get("trackName", "")) < TITLE_ONLY_MIN:
-            continue
-        delta = abs((data.get("duration") or 0) - duration)
-        if delta > TITLE_ONLY_TOLERANCE_MS / 1000.0:
-            continue
-        found.append((delta, data))
-    return [data for _, data in sorted(found, key=lambda x: x[0])]
-
-
-def _netease_search(query):
-    try:
-        r = requests.get(
-            f"{NETEASE_BASE}/search/get",
-            params={"s": query, "type": 1, "limit": 10},
-            headers=NETEASE_HEADERS,
-            timeout=8,
-        )
-        if r.status_code != 200:
-            return []
-        return (r.json().get("result") or {}).get("songs") or []
-    except Exception:
-        return []
-
-
-def fetch_netease(artist, title, duration, with_translation=False):
-    """lrclib is thin on non-Western catalogues; NetEase fills many gaps.
-
-    With `with_translation`, returns (lines, translated) — the second being
-    NetEase's own translation track, empty when the song has none.
-    """
-    # Once per spelling of the credit. NetEase writes artists in Chinese —
-    # 검정치마 is filed as 黑裙子 — so the name is never checked against the
-    # results; it is only used to ask a better question.
-    songs = []
-    for name in (artist_variants(artist) or [artist]):
-        songs = _netease_search(f"{title} {name}")
-        if _accepted(songs, title, duration, TITLE_MIN,
-                     NETEASE_DURATION_TOLERANCE_MS):
-            break
-    strict = False
-    if not _accepted(songs, title, duration, TITLE_MIN,
-                     NETEASE_DURATION_TOLERANCE_MS):
-        # Nobody there answers to any of those names. Ask for the title on
-        # its own, and then insist on it.
-        alone = _netease_search(title)
-        if _accepted(alone, title, duration, TITLE_ONLY_MIN,
-                     TITLE_ONLY_TOLERANCE_MS):
-            songs, strict = alone, True
-    if strict:
-        floor, tolerance = TITLE_ONLY_MIN, TITLE_ONLY_TOLERANCE_MS
-    else:
-        floor, tolerance = TITLE_MIN, NETEASE_DURATION_TOLERANCE_MS
-
-    target_ms = duration * 1000
-    # Ranked by how well the name matches first, and only then by length.
-    # Length alone let a search for one song answer with another of the
-    # same duration by the same artist, which is a worse failure than
-    # finding nothing: the words are confidently wrong and in time.
-    scored = []
-    for song in songs:
-        delta = abs(song.get("duration", 0) - target_ms)
-        if delta > tolerance:
-            continue
-        score = title_score(title, song.get("name", ""))
-        if score < floor:
-            continue
-        scored.append((-score, delta, song.get("id"),
-                       tuple(a.get("name", "") for a in (song.get("artists") or []))))
-    candidates = [(delta, song_id, credited)
-                  for _, delta, song_id, credited in sorted(scored)]
-
-    # The closest duration is often a remaster with no lyrics attached, so
-    # keep walking outward until a release actually has some.
-    for _, song_id, credited_as in candidates[:NETEASE_MAX_TRIES]:
-        try:
-            r = requests.get(
-                f"{NETEASE_BASE}/song/lyric",
-                params={"id": song_id, "lv": 1, "kv": 1, "tv": -1},
-                headers=NETEASE_HEADERS,
-                timeout=8,
-            )
-            if r.status_code != 200:
-                continue
-            payload = r.json()
-            lyric = (payload.get("lrc") or {}).get("lyric")
-        except Exception:
-            continue
-
-        lines = parse_lrc(lyric) if lyric else []
-        if lines:
-            # NetEase carries a human translation of its own for a lot of
-            # East Asian songs. Where it is the language the listener asked
-            # for, it is worth far more than anything we can machine out.
-            # NetEase writes every name in Chinese — 백예린 is filed as
-            # 白艺潾 — and those names end up in the credits. It also tells
-            # us what it calls this song's artist, so the ones that match
-            # can be put back into the name the listener knows.
-            lines = _restore_artist_name(lines, credited_as, artist)
-            translated = parse_lrc(
-                (payload.get("tlyric") or {}).get("lyric") or ""
-            )
-            return (lines, translated) if with_translation else lines
-
-    return ([], []) if with_translation else []
+        bpm = (found.get("rhythm") or {}).get("bpm")
+        if bpm and BPM_MIN <= bpm <= BPM_MAX:
+            return float(bpm)
+    return None

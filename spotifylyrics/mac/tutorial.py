@@ -56,6 +56,7 @@ from . import backdrop_impl as backdrop
 from . import sources
 from . import overlay as overlay_mod
 from .overlay import GLASS_AVAILABLE, OVERLAY_LEVEL
+from .windows import DismissableWindow
 from ..core import textproc
 
 WIDTH = 620
@@ -124,7 +125,7 @@ class TutorialWindow(NSObject):
 
     @objc.python_method
     def _build(self):
-        window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+        window = DismissableWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             NSMakeRect(0, 0, WIDTH, HEIGHT),
             NSWindowStyleMaskTitled | NSWindowStyleMaskClosable,
             NSBackingStoreBuffered,
@@ -731,6 +732,21 @@ class TutorialWindow(NSObject):
         self.window.makeKeyAndOrderFront_(None)
         self._set_demo_running(True)
 
+    @objc.python_method
+    def hide(self):
+        """Put the tour away when the listener's attention goes elsewhere.
+
+        Except on the permissions page: granting one sends them out to
+        macOS's own prompt or to System Settings, and the page is sitting
+        there watching for the answer. Closing the tour mid-errand would
+        leave them nothing to come back to.
+        """
+        if not self.window.isVisible():
+            return
+        if self.pages[self.page][3] == self._stage_permissions:
+            return
+        self.window.performClose_(None)
+
     def goBack_(self, sender):
         self.page = max(0, self.page - 1)
         self._render()
@@ -926,7 +942,7 @@ class TutorialWindow(NSObject):
             i = self.demo_index - 2 + slot
             line = DEMO_LINES[i % len(DEMO_LINES)] if i >= 0 else ("", "", "")
             rows.append({"lyric": line[0], "rom": line[1], "trans": line[2]})
-        self.overlay.render(self.demo_index, rows)
+        self.overlay.show_rows(self.demo_index, rows)
         self.overlay.show()
         self.demo_index += 1
 

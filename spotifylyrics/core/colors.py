@@ -73,8 +73,35 @@ PULSE_MIN, PULSE_MAX = 0.30, 0.85
 ORBIT_X, ORBIT_Y = 0.55, 0.40
 
 
+def _artwork_source(where):
+    """Open the artwork, whether it arrived as a URL or as a file.
+
+    macOS gets a URL out of Spotify and nothing at all out of Music.
+    Windows gets no URL from either, and the picture itself from both — its
+    now-playing service hands over a thumbnail stream, which the player
+    backend writes to the cache and names here. Rather than teach the
+    caller which kind of place its artwork lives in, this takes both: a
+    path is a path, and anything else is fetched.
+    """
+    if where and not str(where).startswith(("http://", "https://")):
+        with open(where, "rb") as fh:
+            data = fh.read()
+    else:
+        data = requests.get(where, timeout=8).content
+    # Read into memory either way rather than handing PIL a live file: the
+    # decoder holds whatever it is given until the image is closed, and a
+    # handle per track leaks quietly in a process that stays open all day.
+    return io.BytesIO(data)
+
+
 def album_colors(url):
-    """Up to three distinct key colours from the album artwork."""
+    """Up to three distinct key colours from the album artwork.
+
+    `url` is an http(s) address on macOS and a path into the artwork cache
+    on Windows; see `_artwork_source`. Either way the answer is memoised
+    against it, so a track's colours are extracted once however long it
+    plays for.
+    """
     if url in _album_cache:
         return _album_cache[url]
 
@@ -82,8 +109,7 @@ def album_colors(url):
     try:
         from PIL import Image
 
-        data = requests.get(url, timeout=8).content
-        image = Image.open(io.BytesIO(data)).convert("RGB").resize((64, 64))
+        image = Image.open(_artwork_source(url)).convert("RGB").resize((64, 64))
         quantized = image.quantize(colors=16, method=Image.Quantize.FASTOCTREE)
         pal = quantized.getpalette()
         entries = sorted(quantized.getcolors() or [], reverse=True)

@@ -719,8 +719,15 @@ class Overlay(NSObject):
             self._refresh_text()
 
     @objc.python_method
-    def render(self, idx, rows):
-        """`rows` is one dict per slot with 'lyric' and any sub-line keys."""
+    def show_rows(self, idx, rows):
+        """`rows` is one dict per slot with 'lyric' and any sub-line keys.
+
+        Not called `render`. The Windows overlay is a QWidget, and QWidget
+        has a `render` of its own that Qt calls internally — an override
+        with a different signature there is a crash waiting for whoever
+        first grabs the widget. The two overlays answer to one interface,
+        so the name that is safe on both is the name both use.
+        """
         signature = (idx, tuple(tuple(sorted(row.items())) for row in rows))
         if signature == self.last_signature:
             return

@@ -297,6 +297,22 @@ class AppController(NSObject):
         self._relabel_menu()
         self._sync_toggle_title()
         self._sync_status(force=True)
+        self._apply_menu_icon()
+
+    @objc.python_method
+    def _apply_menu_icon(self):
+        """Show or hide the ♪ without taking the menu apart.
+
+        `setVisible_` is what the system itself uses when an icon is dragged
+        out of the menu bar: the item keeps existing, so the fault reporting
+        and the language relabelling can go on writing to it. Removing it
+        from the status bar would hand back a dead object instead.
+
+        With the ♪ gone, opening the app again is the way back to settings —
+        `applicationShouldHandleReopen:` and the trigger file both land on
+        the settings window.
+        """
+        self.status_item.setVisible_(bool(config.get("show_menu_icon")))
 
     @objc.python_method
     def _relabel_menu(self):
@@ -400,6 +416,20 @@ class AppController(NSObject):
         self.openSettings_(None)
         return True
 
+    def applicationDidResignActive_(self, notification):
+        """Settings is something you open, change and are done with.
+
+        Clicking away is as good as closing it — the window used to sit
+        there beside the lyrics until it was dismissed by hand. The ♪ in the
+        menu bar brings it back with every tab and scroll position intact.
+        The tour goes the same way, with its own exception for the
+        permissions page.
+        """
+        for window in (getattr(self, "settings", None),
+                       getattr(self, "tutorial", None)):
+            if window is not None:
+                window.hide()
+
     @objc.python_method
     def _check_trigger(self):
         """Act on a command left by a second launch of the app."""
@@ -454,6 +484,8 @@ class AppController(NSObject):
             self._sync_status(force=True)
         if key in (None, "show_dock_icon"):
             self._apply_activation_policy()
+        if key in (None, "show_menu_icon"):
+            self._apply_menu_icon()
         if key in (None, "player"):
             self.snapshot = None
             self.poke.set()
@@ -579,7 +611,7 @@ class AppController(NSObject):
         rows[SLOT_CURRENT] = {"lyric": title, "muted": True}
         rows[SLOT_CURRENT + 1] = {"lyric": under, "credit": True}
         rows[SLOT_CURRENT - 1] = {"lyric": note, "credit": True}
-        self.overlay.render(("__nolyrics__", title, note), rows)
+        self.overlay.show_rows(("__nolyrics__", title, note), rows)
         self.overlay.show()
 
     @objc.python_method
@@ -590,7 +622,7 @@ class AppController(NSObject):
         rows = [{} for _ in range(SLOT_COUNT)]
         rows[SLOT_CURRENT] = {"lyric": line}
         rows[SLOT_CURRENT + 1] = {"lyric": detail}
-        self.overlay.render(("__message__", line), rows)
+        self.overlay.show_rows(("__message__", line), rows)
         self.overlay.show()
 
     @objc.python_method
@@ -778,7 +810,7 @@ class AppController(NSObject):
                 row[kind] = values[i] if values and 0 <= i < len(values) else ""
             rows.append(row)
 
-        self.overlay.render(idx, rows)
+        self.overlay.show_rows(idx, rows)
 
 
 def _body_lines(entry):

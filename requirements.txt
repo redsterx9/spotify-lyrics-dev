@@ -6,8 +6,11 @@ requests>=2.31
 # 앨범 커버에서 색 뽑기
 Pillow>=10.0
 
-# 발음 표기
+# 발음 표기 — 그리고 가사 찾기
+# 아래 둘은 발음 표기 말고도, 같은 밴드의 다른 표기를 한 팀으로 알아보는 데
+# 쓴다 (넬=Nell, 새소년=SE SO NEON, 혁오=HYUKOH, 落日飛車=Sunset Rollercoaster).
+# 빼도 앱은 돌지만 한국·중국 음악에서 가사를 못 찾는 곡이 늘어난다. NOTES 4.4b
 pykakasi>=2.2          # 일본어
-pypinyin>=0.51         # 중국어
-korean-romanizer>=0.25 # 한국어
+pypinyin>=0.51         # 중국어 — 한자 표기 잇기
+korean-romanizer>=0.25 # 한국어 — 한글/로마자 표기 잇기
 anyascii>=0.3          # 그 밖의 문자 (러시아어·태국어·그리스어 등)

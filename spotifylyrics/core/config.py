@@ -19,6 +19,7 @@ DEFAULTS = {
     "enabled": True,
     "launch_at_login": False,
     "show_dock_icon": False,
+    "show_menu_icon": True,
     "tutorial_seen": False,
     "auto_update": True,
     "update_skipped": "",     # a version the user chose not to take
